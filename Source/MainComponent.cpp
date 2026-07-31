@@ -50,7 +50,12 @@ MainComponent::MainComponent (AudioEngine& engineToUse)
                       0, 0,     // no inputs on the cable-side manager
                       2, 2,     // the cable is stereo
                       false, false,
-                      true, false)
+                      true, false),
+      monitorSelector (engineToUse.monitorDeviceManager,
+                       0, 0,    // no inputs on the monitor manager
+                       2, 2,    // stereo monitor output
+                       false, false,
+                       true, false)
 {
     engine.onChainChanged = [this]
     {
@@ -67,8 +72,9 @@ MainComponent::MainComponent (AudioEngine& engineToUse)
     chainHeading.setText ("Plugin chain (mic -> top to bottom -> cable)", juce::dontSendNotification);
     inputHeading.setText ("Input device (your mic)", juce::dontSendNotification);
     outputHeading.setText ("Output device (CABLE Input)", juce::dontSendNotification);
+    monitorHeading.setText ("Monitor output (headphones)", juce::dontSendNotification);
 
-    for (auto* label : { &chainHeading, &inputHeading, &outputHeading })
+    for (auto* label : { &chainHeading, &inputHeading, &outputHeading, &monitorHeading })
         label->setFont (juce::Font (juce::FontOptions (15.0f)));
 
     addAndMakeVisible (chainHeading);
@@ -80,14 +86,49 @@ MainComponent::MainComponent (AudioEngine& engineToUse)
     addAndMakeVisible (autostartToggle);
     addAndMakeVisible (statusLabel);
     addAndMakeVisible (warningLabel);
+    addAndMakeVisible (monitorHeading);
+    addAndMakeVisible (monitorSelector);
+    addAndMakeVisible (monitoringToggle);
+    addAndMakeVisible (monitorVolumeSlider);
+    addAndMakeVisible (monitorHint);
 
-    for (auto* button : { &addButton, &removeButton, &upButton, &downButton, &editorButton, &managerButton })
+    monitoringToggle.setToggleState (engine.isMonitoringEnabled(), juce::dontSendNotification);
+    monitoringToggle.onClick = [this]
+    {
+        engine.setMonitoringEnabled (monitoringToggle.getToggleState());
+    };
+
+    monitorVolumeSlider.setSliderStyle (juce::Slider::LinearHorizontal);
+    monitorVolumeSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 22);
+    monitorVolumeSlider.setRange (0.0, 1.0, 0.01);
+    monitorVolumeSlider.setValue (engine.getMonitorGain(), juce::dontSendNotification);
+    monitorVolumeSlider.onValueChange = [this]
+    {
+        engine.setMonitorGain ((float) monitorVolumeSlider.getValue());
+    };
+
+    monitorHint.setText ("Monitor volume - use headphones; monitoring to speakers can feed back into the mic.",
+                         juce::dontSendNotification);
+    monitorHint.setFont (juce::Font (juce::FontOptions (12.0f)));
+    monitorHint.setColour (juce::Label::textColourId, juce::Colours::grey);
+
+    addAndMakeVisible (monitorWarningLabel);
+    monitorWarningLabel.setJustificationType (juce::Justification::centredLeft);
+    monitorWarningLabel.setColour (juce::Label::textColourId, juce::Colours::orangered);
+
+    for (auto* button : { &addButton, &removeButton, &upButton, &downButton, &editorButton, &managerButton, &bypassButton })
         addAndMakeVisible (*button);
 
     addButton.onClick     = [this] { showAddPluginMenu(); };
     removeButton.onClick  = [this] { engine.removePlugin (chainList.getSelectedRow()); };
     editorButton.onClick  = [this] { openEditorForRow (chainList.getSelectedRow()); };
     managerButton.onClick = [this] { showPluginManager(); };
+
+    bypassButton.onClick = [this]
+    {
+        auto row = chainList.getSelectedRow();
+        engine.setSlotBypassed (row, ! engine.isSlotBypassed (row));
+    };
 
     upButton.onClick = [this]
     {
@@ -136,7 +177,7 @@ MainComponent::MainComponent (AudioEngine& engineToUse)
     chainList.setRowHeight (26);
     updateButtons();
     startTimerHz (2);
-    setSize (900, 600);
+    setSize (1000, 780);
 
     // A click inside a device selector (or keyboard focus inside one, for
     // keyboard-driven and slow dropdown picks) marks the next device change
@@ -183,7 +224,8 @@ void MainComponent::resized()
 {
     auto area = getLocalBounds().reduced (10);
 
-    auto bottom = area.removeFromBottom (44);
+    auto bottom = area.removeFromBottom (66);
+    monitorWarningLabel.setBounds (bottom.removeFromTop (22));
     warningLabel.setBounds (bottom.removeFromTop (22));
     statusLabel.setBounds (bottom);
 
@@ -191,7 +233,7 @@ void MainComponent::resized()
 
     chainHeading.setBounds (left.removeFromTop (24));
 
-    auto controls = left.removeFromBottom (100);
+    auto controls = left.removeFromBottom (132);
     auto row1 = controls.removeFromTop (32);
     addButton.setBounds (row1.removeFromLeft (row1.getWidth() / 3).reduced (2));
     removeButton.setBounds (row1.removeFromLeft (row1.getWidth() / 2).reduced (2));
@@ -202,14 +244,30 @@ void MainComponent::resized()
     downButton.setBounds (row2.removeFromLeft (row2.getWidth() / 2).reduced (2));
     managerButton.setBounds (row2.reduced (2));
 
+    auto row3 = controls.removeFromTop (32);
+    bypassButton.setBounds (row3.removeFromLeft (row3.getWidth() / 3).reduced (2));
+
     autostartToggle.setBounds (controls.removeFromTop (30).reduced (2));
 
     chainList.setBounds (left.reduced (2, 4));
 
+    // Monitor controls sit in a fixed strip at the bottom of the right column;
+    // the three device selectors split the remaining height evenly.
+    auto monitorControls = area.removeFromBottom (86);
+    monitoringToggle.setBounds (monitorControls.removeFromTop (28).reduced (2));
+    monitorVolumeSlider.setBounds (monitorControls.removeFromTop (30).reduced (2));
+    monitorHint.setBounds (monitorControls.reduced (2));
+
+    auto third = area.getHeight() / 3;
+
     inputHeading.setBounds (area.removeFromTop (24));
-    inputSelector.setBounds (area.removeFromTop (area.getHeight() / 2 - 24).reduced (2, 4));
+    inputSelector.setBounds (area.removeFromTop (third - 24).reduced (2, 4));
+
     outputHeading.setBounds (area.removeFromTop (24));
-    outputSelector.setBounds (area.reduced (2, 4));
+    outputSelector.setBounds (area.removeFromTop (third - 24).reduced (2, 4));
+
+    monitorHeading.setBounds (area.removeFromTop (24));
+    monitorSelector.setBounds (area.reduced (2, 4));
 }
 
 //==============================================================================
@@ -224,10 +282,13 @@ void MainComponent::paintListBoxItem (int row, juce::Graphics& g, int width, int
         g.fillAll (findColour (juce::TextEditor::highlightColourId));
 
     juce::String text (juce::String (row + 1) + ".  " + engine.getPluginName (row));
-    auto missing = engine.isSlotMissing (row);
+    auto missing  = engine.isSlotMissing (row);
+    auto bypassed = engine.isSlotBypassed (row);
 
     if (missing)
         text << "   (missing - plugin not found, settings preserved)";
+    else if (bypassed)
+        text << "   (disabled)";
 
     if (auto* instance = engine.getPluginInstance (row))
     {
@@ -238,7 +299,7 @@ void MainComponent::paintListBoxItem (int row, juce::Graphics& g, int width, int
     }
 
     auto colour = findColour (juce::ListBox::textColourId);
-    g.setColour (missing ? colour.withAlpha (0.5f) : colour);
+    g.setColour ((missing || bypassed) ? colour.withAlpha (0.5f) : colour);
     g.drawText (text, 8, 0, width - 12, height, juce::Justification::centredLeft);
 }
 
@@ -311,27 +372,52 @@ void MainComponent::timerCallback()
 
     statusLabel.setText (status, juce::dontSendNotification);
     warningLabel.setText (warning, juce::dontSendNotification);
+    monitorWarningLabel.setText (engine.getMonitorWarning(), juce::dontSendNotification);
 }
 
 //==============================================================================
 void MainComponent::showAddPluginMenu()
 {
+    // Menu-item id for the native NVIDIA node. Far above any KnownPluginList
+    // index (those are 1..N), so getIndexChosenByMenu() never mistakes it.
+    constexpr int nvidiaItemId = 0x7FFFFF01;
+
     auto types = engine.knownPlugins.getTypes();
 
-    if (types.isEmpty())
-    {
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
-                                                "No plugins scanned yet",
-                                                "Use \"Manage Plugins...\" to scan your VST folders first.");
-        return;
-    }
-
     juce::PopupMenu menu;
-    juce::KnownPluginList::addToMenu (menu, types, juce::KnownPluginList::sortByManufacturer);
+
+    juce::String nvidiaLabel ("NVIDIA Noise Removal");
+    const bool nvidiaAddable = ! engine.hasNoiseSuppression();
+
+    if (! nvidiaAddable)
+        nvidiaLabel += "  (already in chain)";
+    else if (! engine.isNoiseSuppressionAvailable())
+        nvidiaLabel += "  (SDK not installed - adds as pass-through)";
+
+    menu.addItem (nvidiaItemId, nvidiaLabel, nvidiaAddable);
+    menu.addSeparator();
+
+    if (types.isEmpty())
+        menu.addItem (nvidiaItemId + 1, "No plugins scanned - use \"Manage Plugins...\"", false);
+    else
+        juce::KnownPluginList::addToMenu (menu, types, juce::KnownPluginList::sortByManufacturer);
 
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&addButton),
-                        [this, types] (int result)
+                        [this, types, nvidiaItemId] (int result)
                         {
+                            if (result == 0)
+                                return;
+
+                            if (result == nvidiaItemId)
+                            {
+                                juce::String error;
+
+                                if (! engine.addNoiseSuppression (error))
+                                    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
+                                                                            "Could not add NVIDIA Noise Removal", error);
+                                return;
+                            }
+
                             auto index = juce::KnownPluginList::getIndexChosenByMenu (types, result);
 
                             if (index < 0)
@@ -408,4 +494,10 @@ void MainComponent::updateButtons()
     editorButton.setEnabled (haveSelection && engine.getPluginInstance (row) != nullptr);
     upButton.setEnabled (haveSelection && row > 0);
     downButton.setEnabled (haveSelection && row < engine.getNumPlugins() - 1);
+
+    // A missing slot has no live node to disable/enable; otherwise the button
+    // label tracks the selected row's current state.
+    auto canBypass = haveSelection && engine.getPluginInstance (row) != nullptr;
+    bypassButton.setEnabled (canBypass);
+    bypassButton.setButtonText (canBypass && engine.isSlotBypassed (row) ? "Enable" : "Disable");
 }

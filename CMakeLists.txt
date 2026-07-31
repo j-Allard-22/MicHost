@@ -41,7 +41,13 @@ target_sources(MicHost PRIVATE
     Source/Main.cpp
     Source/AudioEngine.cpp
     Source/MainComponent.cpp
-    Source/RateMatchedBridge.cpp)
+    Source/RateMatchedBridge.cpp
+    Source/RateMatchedStage.cpp
+    # NVIDIA Audio Effects (NvAFX) denoiser node. Runtime dynamic-load only:
+    # no SDK gating, no include dirs, no link libs (see Source/NvAfxAbi.h).
+    Source/NvAfxLoader.cpp
+    Source/NvAfxDenoiserProcessor.cpp
+    Source/NvAfxEditor.cpp)
 
 target_compile_definitions(MicHost PRIVATE
     MICHOST_VERSION="${PROJECT_VERSION}"

@@ -15,6 +15,7 @@
 #include "AudioEngine.h"
 #include "MainComponent.h"
 #include "PluginScanning.h"
+#include "NvAfxLoader.h"
 
 //==============================================================================
 class MainWindow : public juce::DocumentWindow
@@ -151,13 +152,14 @@ class MicHostApplication : public juce::JUCEApplication
 public:
     const juce::String getApplicationName() override    { return "MicHost"; }
     const juce::String getApplicationVersion() override { return MICHOST_VERSION; } // single-sourced from CMake project VERSION
-    // Single instance for the tray app, but two kinds of secondary process
-    // must be allowed through (otherwise JUCE forwards their command line to
-    // the running instance and they exit silently): the --list-devices
-    // diagnostic, and the plugin-scanner worker this exe respawns as.
+    // Single instance for the tray app, but the secondary processes must be
+    // allowed through (otherwise JUCE forwards their command line to the running
+    // instance and they exit silently): the --list-devices and --nvafx-selftest
+    // diagnostics, and the plugin-scanner worker this exe respawns as.
     bool moreThanOneInstanceAllowed() override
     {
         return getCommandLineParameters().contains ("--list-devices")
+            || getCommandLineParameters().contains ("--nvafx-selftest")
             || getCommandLineParameters().contains ("--" + juce::String (scannerProcessUID) + ":");
     }
 
@@ -187,6 +189,12 @@ public:
         if (commandLine.contains ("--list-devices"))
         {
             listDevicesAndQuit();
+            return;
+        }
+
+        if (commandLine.contains ("--nvafx-selftest"))
+        {
+            nvAfxSelfTestAndQuit();
             return;
         }
 
@@ -303,6 +311,127 @@ private:
             .replaceWithText (report);
 
         setApplicationReturnValue (0);
+        quit();
+    }
+
+    // Diagnostic mode: "MicHost --nvafx-selftest" loads the NVIDIA Audio Effects
+    // SDK, builds the 48 kHz denoiser (timing the first-load TensorRT engine
+    // build), runs one silent 480-sample frame on the GPU, and reports the
+    // queried frame size / channel count - an end-to-end check that the SDK,
+    // driver and models are wired correctly, without launching the full app
+    // (so it needs no audio devices and sidesteps the tray/window). Writes to
+    // stdout and MicHost-nvafx-selftest.txt, then exits (0 = PASS, 1 = FAIL).
+    void nvAfxSelfTestAndQuit()
+    {
+#if JUCE_WINDOWS
+        auto stdoutHandle = GetStdHandle (STD_OUTPUT_HANDLE);
+
+        if (stdoutHandle == nullptr || stdoutHandle == INVALID_HANDLE_VALUE)
+        {
+            if (AttachConsole (ATTACH_PARENT_PROCESS))
+            {
+                FILE* reopened = nullptr;
+                freopen_s (&reopened, "CONOUT$", "w", stdout);
+            }
+        }
+#endif
+
+        auto& loader = NvAfxLoader::get();
+
+        juce::String report;
+        report << "NVIDIA Audio Effects SDK self-test" << juce::newLine
+               << "NVAFX_SDK_DIR : "
+               << juce::SystemStats::getEnvironmentVariable ("NVAFX_SDK_DIR", "(not set)") << juce::newLine
+               << "SDK status    : " << loader.getStatusMessage() << juce::newLine;
+
+        bool pass = false;
+
+        if (! loader.isAvailable())
+        {
+            report << juce::newLine
+                   << "FAIL: SDK not available. If it is installed, the likeliest cause is that"    << juce::newLine
+                   << "      NVAFX_SDK_DIR was set by the installer but this process did not inherit" << juce::newLine
+                   << "      it - launch from a new shell or after a reboot."                         << juce::newLine;
+        }
+        else
+        {
+            const char* selector = NVAFX_EFFECT_DENOISER;
+            const auto  model    = loader.getModelPath (selector);
+
+            report << juce::newLine
+                   << "Effect        : " << selector << juce::newLine
+                   << "Model         : " << (model.isEmpty() ? juce::String ("MISSING") : model) << juce::newLine;
+
+            NvAFX_Handle handle = nullptr;
+
+            if (model.isNotEmpty()
+                && loader.CreateEffect (selector, &handle) == NVAFX_STATUS_SUCCESS
+                && handle != nullptr)
+            {
+                loader.SetString (handle, NVAFX_PARAM_MODEL_PATH, model.toRawUTF8());
+                loader.SetU32   (handle, NVAFX_PARAM_INPUT_SAMPLE_RATE,  48000);
+                loader.SetU32   (handle, NVAFX_PARAM_OUTPUT_SAMPLE_RATE, 48000);
+                loader.SetU32   (handle, NVAFX_PARAM_SAMPLE_RATE,        48000);
+                loader.SetFloat (handle, NVAFX_PARAM_INTENSITY_RATIO, 1.0f);
+
+                const auto t0         = juce::Time::getMillisecondCounterHiRes();
+                const auto loadStatus = loader.Load (handle);
+                const auto loadMs     = juce::Time::getMillisecondCounterHiRes() - t0;
+
+                report << "Load          : " << (loadStatus == NVAFX_STATUS_SUCCESS ? "OK" : "FAILED")
+                       << "  (" << juce::String (loadMs, 0) << " ms - first run builds the TensorRT engine)"
+                       << juce::newLine;
+
+                if (loadStatus == NVAFX_STATUS_SUCCESS)
+                {
+                    unsigned frame = 0, channels = 0;
+                    loader.GetU32 (handle, NVAFX_PARAM_NUM_SAMPLES_PER_FRAME, &frame);
+                    loader.GetU32 (handle, NVAFX_PARAM_NUM_CHANNELS,          &channels);
+
+                    std::vector<float> in  ((size_t) juce::jmax (1u, frame), 0.0f);
+                    std::vector<float> out ((size_t) juce::jmax (1u, frame), 0.0f);
+                    const float* inPtr[1]  { in.data() };
+                    float*       outPtr[1] { out.data() };
+                    const auto runStatus = loader.Run (handle, inPtr, outPtr, frame,
+                                                       channels == 0 ? 1u : channels);
+
+                    report << "Frame size    : " << (int) frame
+                           << (frame == (unsigned) nvafxExpectedFrameSamples
+                                   ? "  (expected 480) OK" : "  UNEXPECTED (expected 480)")
+                           << juce::newLine
+                           << "Channels      : " << (int) channels << juce::newLine
+                           << "Run (silence) : " << (runStatus == NVAFX_STATUS_SUCCESS ? "OK" : "FAILED")
+                           << juce::newLine;
+
+                    pass = (frame == (unsigned) nvafxExpectedFrameSamples)
+                        && runStatus == NVAFX_STATUS_SUCCESS;
+                }
+
+                loader.DestroyEffect (handle);
+            }
+            else
+            {
+                report << "CreateEffect  : FAILED" << juce::newLine;
+            }
+
+            // The other exposed effects: confirm their 48 kHz models exist
+            // (no full load, to keep the self-test quick).
+            report << juce::newLine << "Other models  :" << juce::newLine;
+
+            for (auto* other : { NVAFX_EFFECT_DEREVERB, NVAFX_EFFECT_DEREVERB_DENOISER })
+                report << "  " << juce::String (other).paddedRight (' ', 18)
+                       << (loader.getModelPath (other).isNotEmpty() ? "found" : "MISSING") << juce::newLine;
+        }
+
+        report << juce::newLine << "RESULT: " << (pass ? "PASS" : "FAIL") << juce::newLine;
+
+        std::cout << report << std::flush;
+
+        juce::File::getCurrentWorkingDirectory()
+            .getChildFile ("MicHost-nvafx-selftest.txt")
+            .replaceWithText (report);
+
+        setApplicationReturnValue (pass ? 0 : 1);
         quit();
     }
 

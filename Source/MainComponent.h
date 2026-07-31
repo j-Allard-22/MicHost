@@ -40,10 +40,17 @@ private:
     juce::ListBox chainList { "chain", this };
     juce::TextButton addButton { "Add..." }, removeButton { "Remove" },
                      upButton { "Move Up" }, downButton { "Move Down" },
-                     editorButton { "Open Editor" }, managerButton { "Manage Plugins..." };
-    juce::AudioDeviceSelectorComponent inputSelector, outputSelector;
+                     editorButton { "Open Editor" }, managerButton { "Manage Plugins..." },
+                     bypassButton { "Disable" };
+    juce::AudioDeviceSelectorComponent inputSelector, outputSelector, monitorSelector;
     juce::ToggleButton autostartToggle { "Start with Windows (minimised to tray)" };
+    juce::ToggleButton monitoringToggle { "Enable monitoring" };
+    juce::Slider monitorVolumeSlider;
     juce::Label chainHeading, inputHeading, outputHeading, statusLabel, warningLabel;
+    juce::Label monitorHeading, monitorHint;
+    // Its own line, not a slot in the warningLabel priority chain: a misrouted
+    // monitor can corrupt the MAIN feed and must never be masked by another warning.
+    juce::Label monitorWarningLabel;
 
     juce::OwnedArray<PluginWindow> editorWindows;
     juce::Component::SafePointer<juce::DialogWindow> pluginManagerDialog;

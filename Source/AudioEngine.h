@@ -36,6 +36,12 @@ public:
     void shutdown();
 
     juce::AudioDeviceManager inputDeviceManager, outputDeviceManager;
+
+    // Optional third output: hears the processed chain live on a separately-
+    // clocked device (headphones). Non-critical - a lost monitor never degrades
+    // health or touches the mic->cable feed.
+    juce::AudioDeviceManager monitorDeviceManager;
+
     juce::AudioPluginFormatManager formatManager;
     juce::KnownPluginList knownPlugins;
 
@@ -49,9 +55,22 @@ public:
     // nothing is lost if the plugin comes back later.
     bool isSlotMissing (int index) const;
 
+    // Reversibly disable a plugin: it stays in the graph (state + editor intact)
+    // but is routed around, exactly like a missing slot, until re-enabled.
+    bool isSlotBypassed (int index) const;
+    void setSlotBypassed (int index, bool shouldBypass);
+
     bool addPlugin (const juce::PluginDescription& desc, juce::String& errorMessage);
     void removePlugin (int index);
     void movePlugin (int index, int delta);
+
+    // NVIDIA Audio Effects denoiser - a native node, not a scanned plugin. It
+    // rides the same chain/graph/persistence paths as a plugin (it is an
+    // AudioPluginInstance), so only these three helpers and one restoreChain()
+    // branch are bespoke.
+    bool addNoiseSuppression (juce::String& errorMessage);
+    bool isNoiseSuppressionAvailable() const; // SDK DLL / models / GPU present
+    bool hasNoiseSuppression() const;         // already somewhere in the chain
 
     int getTotalPluginLatencySamples() const;
 
@@ -67,6 +86,25 @@ public:
     // True when the input and output devices are the same endpoint (capturing
     // what we render) - a feedback loop the name-match above can miss.
     bool inputEqualsOutput() const;
+
+    // Audio monitoring: hear the processed chain output on monitorDeviceManager's
+    // device. Enabling attaches the monitor render callback (and starts the tap);
+    // gain scales the monitor output only, never the cable feed. Both persist.
+    void setMonitoringEnabled (bool shouldMonitor);
+    bool isMonitoringEnabled() const { return props.getBoolValue ("monitorEnabled", false); }
+    void setMonitorGain (float linearGain);
+    float getMonitorGain() const { return (float) props.getDoubleValue ("monitorGain", 1.0); }
+
+    // Monitor-routing hazards. Monitoring can silently corrupt the MAIN feed by
+    // looping processed audio back into the captured mic, so these are checked
+    // before arming and surfaced in the UI and the tray.
+    bool monitorEqualsOutput() const;            // two render clients on one endpoint = doubled cable feed
+    bool monitorLooksLikeVirtualCable() const;   // monitoring into a cable instead of headphones
+    bool monitorSharesHardwareWithInput() const; // e.g. GoXLR "Sample" -> "Chat Mic" internal loopback
+
+    // Single source of truth for the monitor warning (empty = no problem), used
+    // by both the UI warning line and updateHealth().
+    juce::String getMonitorWarning() const;
 
     // Total xruns across both devices and across device reopens (each raw
     // counter resets to zero on reopen, useless for soak tests by itself).
@@ -101,6 +139,7 @@ private:
         juce::AudioProcessorGraph::NodeID nodeID;
         juce::String name;
         std::unique_ptr<juce::XmlElement> unloadedXml; // non-null = missing plugin; holds the saved SLOT verbatim
+        bool bypassed = false;                         // user-disabled: kept in the graph but routed around
     };
 
     // Per-side watchdog bookkeeping (input side and output side reconcile
@@ -121,6 +160,7 @@ private:
     void adoptSideAsDesired (WatchedSide& side, const juce::String& reason);
     void runDeviceWatchdog();
     void reconcileSide (WatchedSide& side);
+    void reconcileMonitoring();   // owns the armed state; self-heals on device change
     void updateHealth();
     void accumulateXRuns (juce::AudioDeviceManager& manager, int& lastSeen, const char* label);
     void rebuildConnections();
@@ -137,6 +177,7 @@ private:
     bool hasShutDown = false;
 
     int lastSeenXRunsIn = 0, lastSeenXRunsOut = 0, cumulativeXRuns = 0, timerTicks = 0;
+    bool monitorArmed = false;   // monitor callback attached + tap running
 
     WatchedSide inputSide  { &inputDeviceManager,  "desiredInputDevice",  {}, true };
     WatchedSide outputSide { &outputDeviceManager, "desiredOutputDevice", {}, false };

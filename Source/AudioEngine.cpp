@@ -3,6 +3,8 @@
 
 #include "AudioEngine.h"
 #include "PluginScanning.h"
+#include "NvAfxDenoiserProcessor.h"
+#include "NvAfxLoader.h"
 
 AudioEngine::AudioEngine (juce::PropertiesFile& propertiesFile)
     : props (propertiesFile)
@@ -38,6 +40,7 @@ void AudioEngine::initialise()
 
     auto inXml  = props.getXmlValue ("audioInputDeviceState");
     auto outXml = props.getXmlValue ("audioOutputDeviceState");
+    auto monXml = props.getXmlValue ("audioMonitorDeviceState");
 
     // One-time migration from the pre-bridge combined-device key: split the
     // saved names across the two managers and seed the desired-device keys.
@@ -87,6 +90,23 @@ void AudioEngine::initialise()
     inputDeviceManager.initialise  (2, 0, inXml.get(),  /*selectDefaultDeviceOnFailure*/ inXml == nullptr);
     outputDeviceManager.initialise (0, 2, outXml.get(), /*selectDefaultDeviceOnFailure*/ outXml == nullptr);
 
+    // Monitor is opt-in: it must never auto-grab a default output (that could
+    // blast the processed mic into random speakers, or worse into the cable).
+    // NOTE: selectDefaultDeviceOnFailure is only honoured inside
+    // initialiseFromXML - with a null xml, AudioDeviceManager::initialise falls
+    // straight through to initialiseDefault() and opens the Windows default
+    // playback endpoint regardless of the flag. So on first run we still have to
+    // scan device types (the selector needs them) and then close what it grabbed.
+    if (monXml != nullptr)
+    {
+        monitorDeviceManager.initialise (0, 2, monXml.get(), /*selectDefaultDeviceOnFailure*/ false);
+    }
+    else
+    {
+        monitorDeviceManager.initialise (0, 2, nullptr, false);
+        monitorDeviceManager.closeAudioDevice(); // stay silent until the user picks
+    }
+
     // Prefer 48 kHz on first run: the GoXLR runs at a fixed 48 kHz, and
     // matching rates end-to-end avoids hidden shared-mode resampling.
     for (auto* firstRun : { inXml == nullptr ? &inputDeviceManager : nullptr,
@@ -108,6 +128,9 @@ void AudioEngine::initialise()
     inputDeviceManager.addAudioCallback (&bridge.getCaptureCallback());
     outputDeviceManager.addAudioCallback (&bridge.getRenderCallback());
 
+    bridge.setMonitorGain (getMonitorGain());
+    reconcileMonitoring(); // arms the monitor iff it was enabled and is safely routed
+
     rebuildConnections();
     logCurrentDeviceState ("Engine initialised");
     updateHealth(); // the tray icon reads health right after construction
@@ -128,9 +151,12 @@ void AudioEngine::shutdown()
     knownPlugins.removeChangeListener (this);
     inputDeviceManager.removeAudioCallback (&bridge.getCaptureCallback());
     outputDeviceManager.removeAudioCallback (&bridge.getRenderCallback());
+    bridge.setMonitorActive (false);
+    monitorDeviceManager.removeAudioCallback (&bridge.getMonitorRenderCallback());
     graph.clear();
     inputDeviceManager.closeAudioDevice();
     outputDeviceManager.closeAudioDevice();
+    monitorDeviceManager.closeAudioDevice();
 }
 
 void AudioEngine::changeListenerCallback (juce::ChangeBroadcaster* source)
@@ -206,6 +232,7 @@ void AudioEngine::timerCallback()
                       + " overruns=" + juce::String (bridge.getOverruns()));
 
     runDeviceWatchdog();
+    reconcileMonitoring();
     updateHealth();
 }
 
@@ -225,7 +252,9 @@ void AudioEngine::logCurrentDeviceState (const juce::String& context) const
     };
 
     michost::log (context + ": input=" + describe (inputDeviceManager, true)
-                  + " output=" + describe (outputDeviceManager, false));
+                  + " output=" + describe (outputDeviceManager, false)
+                  + " monitor=" + describe (monitorDeviceManager, false)
+                  + (isMonitoringEnabled() ? " (monitoring ON)" : " (monitoring off)"));
 }
 
 void AudioEngine::adoptSideAsDesired (WatchedSide& side, const juce::String& reason)
@@ -368,6 +397,14 @@ void AudioEngine::updateHealth()
             health = Health::degraded;
             text = "Input and output are the same device - feedback loop";
         }
+        else if (getMonitorWarning().isNotEmpty())
+        {
+            // A misrouted monitor can loop back into the captured mic and reach
+            // the far end as doubled audio, so it degrades health even though a
+            // merely ABSENT monitor never does.
+            health = Health::degraded;
+            text = "Monitor routing problem - open MicHost for details";
+        }
         else if (! juce::exactlyEqual (inRate, 48000.0) || ! juce::exactlyEqual (outRate, 48000.0))
         {
             health = Health::degraded;
@@ -414,7 +451,7 @@ void AudioEngine::rebuildConnections()
 
     for (auto& slot : chain)
     {
-        if (slot.unloadedXml != nullptr) // missing plugin: bypass it
+        if (slot.unloadedXml != nullptr || slot.bypassed) // missing OR user-disabled: route around it
             continue;
 
         connectPair (previous, slot.nodeID);
@@ -475,10 +512,77 @@ bool AudioEngine::addPlugin (const juce::PluginDescription& desc, juce::String& 
     return true;
 }
 
+bool AudioEngine::addNoiseSuppression (juce::String& errorMessage)
+{
+    if (hasNoiseSuppression())
+    {
+        errorMessage = "NVIDIA Noise Removal is already in the chain.";
+        return false;
+    }
+
+    auto node = graph.addNode (std::make_unique<NvAfxDenoiserProcessor>());
+    if (node == nullptr)
+    {
+        errorMessage = "The graph could not accept the node.";
+        return false;
+    }
+
+    // Added even when the SDK is absent: the node preserves its slot and passes
+    // audio through until the redistributable is installed (matches how a
+    // missing plugin's slot is kept).
+    chain.push_back ({ node->nodeID, "NVIDIA Noise Removal", nullptr });
+    rebuildConnections();
+    saveChain();
+
+    if (onChainChanged)
+        onChainChanged();
+
+    return true;
+}
+
+bool AudioEngine::isNoiseSuppressionAvailable() const
+{
+    return NvAfxLoader::get().isAvailable();
+}
+
+bool AudioEngine::hasNoiseSuppression() const
+{
+    for (auto& slot : chain)
+        if (auto node = graph.getNodeForId (slot.nodeID))
+            if (dynamic_cast<NvAfxDenoiserProcessor*> (node->getProcessor()) != nullptr)
+                return true;
+
+    return false;
+}
+
 bool AudioEngine::isSlotMissing (int index) const
 {
     return juce::isPositiveAndBelow (index, (int) chain.size())
         && chain[(size_t) index].unloadedXml != nullptr;
+}
+
+bool AudioEngine::isSlotBypassed (int index) const
+{
+    return juce::isPositiveAndBelow (index, (int) chain.size())
+        && chain[(size_t) index].bypassed;
+}
+
+void AudioEngine::setSlotBypassed (int index, bool shouldBypass)
+{
+    if (! juce::isPositiveAndBelow (index, (int) chain.size()))
+        return;
+
+    auto& slot = chain[(size_t) index];
+
+    if (slot.bypassed == shouldBypass)
+        return;
+
+    slot.bypassed = shouldBypass;
+    rebuildConnections();   // re-wires the chain, routing around the disabled slot
+    saveChain();
+
+    if (onChainChanged)
+        onChainChanged();
 }
 
 void AudioEngine::removePlugin (int index)
@@ -526,8 +630,15 @@ int AudioEngine::getTotalPluginLatencySamples() const
     int total = 0;
 
     for (int i = 0; i < getNumPlugins(); ++i)
+    {
+        // A disabled slot is disconnected by rebuildConnections(), so it adds no
+        // real latency even though the processor still reports its own.
+        if (chain[(size_t) i].bypassed)
+            continue;
+
         if (auto* instance = getPluginInstance (i))
             total += instance->getLatencySamples();
+    }
 
     return total;
 }
@@ -562,6 +673,128 @@ bool AudioEngine::inputEqualsOutput() const
     return in.isNotEmpty() && out.isNotEmpty() && in.equalsIgnoreCase (out);
 }
 
+void AudioEngine::setMonitoringEnabled (bool shouldMonitor)
+{
+    auto monitorName = monitorDeviceManager.getAudioDeviceSetup().outputDeviceName;
+
+    props.setValue ("monitorEnabled", shouldMonitor);
+    michost::log (juce::String ("Monitoring ") + (shouldMonitor ? "requested" : "turned off")
+                  + " (monitor device: \"" + (monitorName.isEmpty() ? juce::String ("none") : monitorName) + "\")");
+
+    if (shouldMonitor && monitorEqualsOutput())
+        michost::log ("Monitoring NOT armed: monitor device equals the output device - that would "
+                      "send the processed chain to the cable twice");
+
+    reconcileMonitoring();
+    updateHealth();
+}
+
+void AudioEngine::reconcileMonitoring()
+{
+    // Single owner of the armed state. Re-evaluated every timer tick as well as
+    // on user action, so correcting the monitor device after a refusal arms it
+    // without needing the toggle to be clicked again.
+    //
+    // Refuse to arm into the cable: Windows shared mode accepts two render
+    // clients on one endpoint and SUMS them, so the far end would hear the
+    // processed chain twice, ~21 ms apart.
+    const bool wantArmed = isMonitoringEnabled() && ! monitorEqualsOutput();
+
+    if (wantArmed == monitorArmed)
+        return;
+
+    if (wantArmed)
+    {
+        monitorDeviceManager.addAudioCallback (&bridge.getMonitorRenderCallback());
+        bridge.setMonitorActive (true);
+        michost::log ("Monitoring armed (monitor device: \""
+                      + monitorDeviceManager.getAudioDeviceSetup().outputDeviceName + "\")");
+    }
+    else
+    {
+        bridge.setMonitorActive (false);
+        monitorDeviceManager.removeAudioCallback (&bridge.getMonitorRenderCallback());
+        michost::log ("Monitoring disarmed");
+    }
+
+    monitorArmed = wantArmed;
+}
+
+void AudioEngine::setMonitorGain (float linearGain)
+{
+    bridge.setMonitorGain (linearGain);
+    props.setValue ("monitorGain", (double) linearGain);
+}
+
+bool AudioEngine::monitorEqualsOutput() const
+{
+    auto mon = monitorDeviceManager.getAudioDeviceSetup().outputDeviceName;
+    auto out = outputDeviceManager.getAudioDeviceSetup().outputDeviceName;
+
+    // Same endpoint on both = the shared-mode mixer sums our two render streams.
+    return mon.isNotEmpty() && out.isNotEmpty() && mon.equalsIgnoreCase (out);
+}
+
+bool AudioEngine::monitorLooksLikeVirtualCable() const
+{
+    // Routing the monitor into a virtual cable loops the processed audio back
+    // instead of letting the user hear it. Matches the same endpoints as
+    // inputLooksLikeVirtualCable(), on the monitor output.
+    auto name = monitorDeviceManager.getAudioDeviceSetup().outputDeviceName;
+
+    return name.isNotEmpty()
+        && (name.containsIgnoreCase ("CABLE")
+            || name.containsIgnoreCase ("VB-Audio")
+            || name.containsIgnoreCase ("Voicemeeter")
+            || name.containsIgnoreCase ("Virtual Audio Cable"));
+}
+
+bool AudioEngine::monitorSharesHardwareWithInput() const
+{
+    // Windows endpoint names are "<channel> (<hardware>)", e.g.
+    // "Chat Mic (3- TC-HELICON GoXLR Mini)" and "Sample (3- TC-HELICON GoXLR Mini)".
+    // Two endpoints sharing the hardware part are channels of the SAME physical
+    // device, whose internal mixer can route our monitor straight back into the
+    // captured mic - an inaudible-to-us loop that reaches the far end as doubled
+    // audio. Name-matching a cable can never catch this case.
+    auto hardwarePartOf = [] (const juce::String& endpointName) -> juce::String
+    {
+        auto open  = endpointName.lastIndexOfChar ('(');
+        auto close = endpointName.lastIndexOfChar (')');
+
+        if (open < 0 || close <= open)
+            return {};
+
+        return endpointName.substring (open + 1, close).trim();
+    };
+
+    auto mon = hardwarePartOf (monitorDeviceManager.getAudioDeviceSetup().outputDeviceName);
+    auto in  = hardwarePartOf (inputDeviceManager.getAudioDeviceSetup().inputDeviceName);
+
+    return mon.isNotEmpty() && in.isNotEmpty() && mon.equalsIgnoreCase (in);
+}
+
+juce::String AudioEngine::getMonitorWarning() const
+{
+    if (! isMonitoringEnabled())
+        return {};
+
+    if (monitorEqualsOutput())
+        return "Monitoring is NOT running: the monitor device is the same as the output device, "
+               "which would send the processed chain to the cable twice. Pick your headphones.";
+
+    if (monitorLooksLikeVirtualCable())
+        return "Monitor output is a virtual-cable endpoint - you will not hear the chain and it "
+               "loops back into the cable. Pick your headphones/speakers instead.";
+
+    if (monitorSharesHardwareWithInput())
+        return "Monitor output and your mic are the same hardware - if its mixer routes the monitor "
+               "back into the mic, the far end hears doubled/echoed audio. Use a separate headphone "
+               "output, or check that device's routing.";
+
+    return {};
+}
+
 void AudioEngine::saveChain()
 {
     juce::XmlElement chainXml ("CHAIN");
@@ -572,7 +805,11 @@ void AudioEngine::saveChain()
         // (in position), so its settings survive until the plugin reappears.
         if (auto& unloaded = chain[(size_t) i].unloadedXml)
         {
-            chainXml.addChildElement (new juce::XmlElement (*unloaded));
+            // Re-emit verbatim, but stamp the (possibly just-toggled) bypass flag
+            // so disabling a missing slot survives a restart.
+            auto* copy = new juce::XmlElement (*unloaded);
+            copy->setAttribute ("bypassed", chain[(size_t) i].bypassed);
+            chainXml.addChildElement (copy);
             continue;
         }
 
@@ -581,6 +818,7 @@ void AudioEngine::saveChain()
             continue;
 
         auto* slot = chainXml.createNewChildElement ("SLOT");
+        slot->setAttribute ("bypassed", chain[(size_t) i].bypassed);
         slot->addChildElement (instance->getPluginDescription().createXml().release());
 
         juce::MemoryBlock state;
@@ -599,6 +837,9 @@ void AudioEngine::restoreChain()
 
     for (auto* slot : chainXml->getChildWithTagNameIterator ("SLOT"))
     {
+        // Defaults false for older configs written before the bypass feature.
+        const bool bypassed = slot->getBoolAttribute ("bypassed", false);
+
         juce::PluginDescription desc;
         bool loaded = false;
 
@@ -612,7 +853,25 @@ void AudioEngine::restoreChain()
         if (! loaded)
         {
             // Unparseable slot: keep it as data rather than dropping it.
-            chain.push_back ({ {}, "Unknown plugin", std::make_unique<juce::XmlElement> (*slot) });
+            chain.push_back ({ {}, "Unknown plugin", std::make_unique<juce::XmlElement> (*slot), bypassed });
+            continue;
+        }
+
+        // Our native NVIDIA node is saved with a sentinel identifier (it has no
+        // real plugin format to instantiate from); construct it directly rather
+        // than handing the description to the format manager (which would fail
+        // and demote it to a "missing" slot).
+        if (desc.fileOrIdentifier == NvAfxDenoiserProcessor::kIdentifier)
+        {
+            auto processor = std::make_unique<NvAfxDenoiserProcessor>();
+
+            juce::MemoryBlock state;
+            if (state.fromBase64Encoding (slot->getStringAttribute ("state")) && state.getSize() > 0)
+                processor->setStateInformation (state.getData(), (int) state.getSize());
+
+            if (auto node = graph.addNode (std::move (processor)))
+                chain.push_back ({ node->nodeID, "NVIDIA Noise Removal", nullptr, bypassed });
+
             continue;
         }
 
@@ -622,7 +881,7 @@ void AudioEngine::restoreChain()
         if (instance == nullptr)
         {
             michost::log ("Could not restore \"" + desc.name + "\": " + error);
-            chain.push_back ({ {}, desc.name, std::make_unique<juce::XmlElement> (*slot) });
+            chain.push_back ({ {}, desc.name, std::make_unique<juce::XmlElement> (*slot), bypassed });
             continue;
         }
 
@@ -632,7 +891,7 @@ void AudioEngine::restoreChain()
 
         auto name = desc.name;
         if (auto node = graph.addNode (std::move (instance)))
-            chain.push_back ({ node->nodeID, name, nullptr });
+            chain.push_back ({ node->nodeID, name, nullptr, bypassed });
     }
 }
 
@@ -645,6 +904,9 @@ void AudioEngine::saveState()
 
     if (auto xml = outputDeviceManager.createStateXml())
         props.setValue ("audioOutputDeviceState", xml.get());
+
+    if (auto xml = monitorDeviceManager.createStateXml())
+        props.setValue ("audioMonitorDeviceState", xml.get());
 
     if (auto xml = knownPlugins.createXml())
         props.setValue ("pluginList", xml.get());

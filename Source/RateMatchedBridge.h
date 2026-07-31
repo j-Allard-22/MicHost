@@ -7,45 +7,50 @@
 
 #include <atomic>
 
-// Bridges two independently-clocked WASAPI endpoints (the mic's capture
-// device and the cable's render device) that JUCE would otherwise pair with a
-// drop-on-overflow / zero-pad-on-underflow FIFO and no rate matching.
+#include "RateMatchedStage.h"
+
+// Joins independently-clocked WASAPI endpoints. The mic (capture) and the cable
+// (render) are rate-matched by inputStage; the render callback also drives the
+// AudioProcessorGraph. When monitoring is active, the processed graph output is
+// tapped (post-graph, at the cable clock) and fed through a SECOND independent
+// stage (monitorStage) to a third, separately-clocked monitor device, so the
+// user can hear the exact chain output live.
 //
-// The capture callback pushes frames into a lock-free SPSC ring (mono mics
-// are fanned out to both channels here). The render callback reads the ring
-// fill level, runs a slow PI controller that nudges a fractional resampler
-// ratio around the nominal inputRate/outputRate, pulls resampled frames
-// through per-channel Lagrange interpolators, runs the AudioProcessorGraph on
-// the result, and writes to the device. Steady-state ppm IS the measured
-// clock drift between the two endpoints.
-//
-// Real-time rules: the audio-thread paths allocate nothing and take no locks;
-// all cross-thread state is atomics. prepare/start/stop happen on the message
-// thread (JUCE starts/stops devices there).
+// Real-time rules: the audio-thread paths (capture/render/monitorRender)
+// allocate nothing and take no locks; all cross-thread state is atomic. All
+// allocation and prepare/start/stop happen on the message thread.
 class RateMatchedBridge
 {
 public:
     explicit RateMatchedBridge (juce::AudioProcessor& processorToDrive);
 
-    juce::AudioIODeviceCallback& getCaptureCallback() noexcept { return captureCallback; }
-    juce::AudioIODeviceCallback& getRenderCallback()  noexcept { return renderCallback; }
+    juce::AudioIODeviceCallback& getCaptureCallback()       noexcept { return captureCallback; }
+    juce::AudioIODeviceCallback& getRenderCallback()        noexcept { return renderCallback; }
+    juce::AudioIODeviceCallback& getMonitorRenderCallback() noexcept { return monitorCallback; }
 
-    // Telemetry for the status bar / soak log (any thread).
-    int    getRingFill()     const noexcept { return fillAtomic.load (std::memory_order_relaxed); }
-    int    getRingTarget()   const noexcept { return targetFill; }
-    double getCorrectionPpm() const noexcept { return ppmAtomic.load (std::memory_order_relaxed); }
-    int    getUnderruns()    const noexcept { return underruns.load (std::memory_order_relaxed); }
-    int    getOverruns()     const noexcept { return overruns.load (std::memory_order_relaxed); }
-    bool   isRunning()       const noexcept { return captureRunning.load (std::memory_order_relaxed)
-                                                  && renderRunning.load (std::memory_order_relaxed); }
+    // Mic -> cable telemetry for the status bar / soak log (any thread).
+    int    getRingFill()      const noexcept { return inputStage.getRingFill(); }
+    int    getRingTarget()    const noexcept { return inputStage.getRingTarget(); }
+    double getCorrectionPpm() const noexcept { return inputStage.getCorrectionPpm(); }
+    int    getUnderruns()     const noexcept { return inputStage.getUnderruns(); }
+    int    getOverruns()      const noexcept { return inputStage.getOverruns(); }
+    bool   isRunning()        const noexcept { return inputStage.isRunning(); }
 
-    // Debug escape hatch (props key "bridgeFreezeRatio"): pins the ratio to
-    // the nominal rate quotient so the resampler can be isolated from the
-    // controller when chasing artifacts.
-    void setFreezeRatio (bool shouldFreeze) noexcept { freezeRatio.store (shouldFreeze, std::memory_order_relaxed); }
+    // Debug escape hatch (props key "bridgeFreezeRatio"): pins the mic->cable
+    // ratio to the nominal rate quotient.
+    void setFreezeRatio (bool shouldFreeze) noexcept { inputStage.setFreezeRatio (shouldFreeze); }
 
     // Latency added by the bridge at the fill target, in output samples.
-    int getBridgeLatencySamples() const noexcept { return targetFill; }
+    int getBridgeLatencySamples() const noexcept { return inputStage.getLatencySamples(); }
+
+    // Monitoring (message thread). active gates the post-graph tap; gain scales
+    // the monitor output ONLY - the cable feed is never touched.
+    void setMonitorActive (bool shouldBeActive) noexcept { monitorActive.store (shouldBeActive, std::memory_order_relaxed); }
+    void setMonitorGain (float linearGain)      noexcept { monitorGain.store (linearGain, std::memory_order_relaxed); }
+
+    // Monitor telemetry (any thread).
+    bool   isMonitorRunning()        const noexcept { return monitorStage.isRunning(); }
+    double getMonitorCorrectionPpm() const noexcept { return monitorStage.getCorrectionPpm(); }
 
 private:
     //==========================================================================
@@ -84,6 +89,24 @@ private:
         RateMatchedBridge& bridge;
     };
 
+    struct MonitorCallback final : juce::AudioIODeviceCallback
+    {
+        explicit MonitorCallback (RateMatchedBridge& b) : bridge (b) {}
+
+        void audioDeviceAboutToStart (juce::AudioIODevice* device) override { bridge.monitorAboutToStart (device); }
+        void audioDeviceStopped() override                                  { bridge.monitorStopped(); }
+
+        void audioDeviceIOCallbackWithContext (const float* const*, int,
+                                               float* const* outputChannelData, int numOutputChannels,
+                                               int numSamples,
+                                               const juce::AudioIODeviceCallbackContext&) override
+        {
+            bridge.monitorRender (outputChannelData, numOutputChannels, numSamples);
+        }
+
+        RateMatchedBridge& bridge;
+    };
+
     //==========================================================================
     void captureAboutToStart (juce::AudioIODevice*);
     void captureStopped();
@@ -93,43 +116,30 @@ private:
     void renderStopped();
     void render (float* const* outputChannelData, int numOutputChannels, int numSamples);
 
-    void outputSilence (float* const* outputChannelData, int numOutputChannels, int numSamples);
-    void resetStreamState();
+    void monitorAboutToStart (juce::AudioIODevice*);
+    void monitorStopped();
+    void monitorRender (float* const* outputChannelData, int numOutputChannels, int numSamples);
+
+    static void outputSilence (float* const* outputChannelData, int numOutputChannels, int numSamples);
 
     //==========================================================================
-    static constexpr int ringCapacity = 8192;   // frames; 128 KB total, ~170 ms @48k of worst-case slack
-    static constexpr int targetFill   = 1024;   // frames; ~21 ms cushion = 2 shared-mode periods
-
     juce::AudioProcessor& processor;
 
     CaptureCallback captureCallback { *this };
     RenderCallback  renderCallback  { *this };
+    MonitorCallback monitorCallback { *this };
 
-    juce::AbstractFifo fifo { ringCapacity };
-    juce::AudioBuffer<float> ring { 2, ringCapacity };
+    RateMatchedStage inputStage;    // mic -> cable
+    RateMatchedStage monitorStage;  // cable (post-graph) -> monitor
 
-    juce::LagrangeInterpolator interpolator[2];
-    juce::AudioBuffer<float> scratch;       // contiguous staging for split FIFO reads
-    juce::AudioBuffer<float> processBuffer; // graph I/O
+    juce::AudioBuffer<float> processBuffer; // graph I/O (render thread)
+    juce::AudioBuffer<float> monitorBuffer; // monitor pull target (monitor thread)
     juce::MidiBuffer midi;
 
-    // Controller state - render thread only.
-    enum class Stream { priming, acquiring, locked };
-    Stream stream = Stream::priming;
-    double fillLpf = targetFill;
-    double integrator = 0.0;
-    double lastCorrection = 0.0;
-    double blocksInAcquisition = 0.0;
     int renderBlockSize = 0;
-
-    // Cross-thread state.
-    std::atomic<double> inputRate { 0.0 }, outputRate { 0.0 };
-    std::atomic<bool> captureRunning { false }, renderRunning { false };
     std::atomic<bool> graphPrepared { false };
-    std::atomic<bool> resetRequest { true };
-    std::atomic<bool> freezeRatio { false };
-    std::atomic<int> fillAtomic { 0 }, underruns { 0 }, overruns { 0 };
-    std::atomic<double> ppmAtomic { 0.0 };
+    std::atomic<bool> monitorActive { false };
+    std::atomic<float> monitorGain { 1.0f };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RateMatchedBridge)
 };
