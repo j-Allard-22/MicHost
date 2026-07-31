@@ -82,9 +82,47 @@ same machine does not bypass SAC either.
   (`fill`, `corr` in ppm — the measured clock drift — `underruns/overruns`).
   Include it in bug reports.
 - Settings: `%APPDATA%\MicHost\MicHost.settings` (device choices, scanned
-  plugin list, the chain with each plugin's saved state). Copy it to another
-  machine to migrate the chain; if a plugin is missing there, its slot is
-  kept greyed-out with settings preserved rather than dropped.
+  plugin list, the chain with each plugin's saved state). To move a chain to
+  another machine use **Export Profile...** rather than copying this file —
+  see below.
+
+## Sharing a setup (profiles)
+
+**Export Profile...** writes a single `.michost` file holding the whole chain —
+every plugin, in order, with its saved settings — plus your plugin search
+folders and the monitor preferences. Send it to someone else, or carry it to a
+new install, and **Import Profile...** rebuilds the same processing there.
+
+A profile deliberately carries **no device selections**, no buffer size and no
+"start with Windows" setting: those name hardware that exists only on the
+machine that exported them, so importing one can never leave you capturing from
+a microphone you do not have. It is plain XML — open it in Notepad and the
+header lists the plugins the chain needs.
+
+Importing shows you what will happen before it happens: how many slots load
+here, which ones will be re-linked, and which plugins are missing. Then:
+
+- **Plugins found at a different path** (they moved, or the sender installed
+  them elsewhere) are re-linked automatically — matched on the plugin's own
+  identity, not its file path — and keep their settings.
+- **Missing plugins keep their slot and their settings**, greyed out, and the
+  audio simply routes around them. Install the plugin, scan for it with
+  "Manage Plugins...", and MicHost offers to re-link it; double-clicking a
+  greyed-out row does the same thing.
+- **Your previous chain is backed up first** to a timestamped `.michost` in
+  `%APPDATA%\MicHost`; importing that file undoes the change. The ten most
+  recent backups are kept.
+
+**Including the plugin binaries** is offered as a second export option, and
+makes a much larger file (a zip, same `.michost` extension) that installs the
+plugins on the receiving machine — into the per-user VST3 folder, so it needs
+no administrator rights, and skipping anything already installed there. Read
+the confirmation dialog before using it: most plugin licences do not permit
+passing binaries on, licensed plugins are usually tied to a machine and may
+arrive in demo mode, and only the plugin file itself is copied — not any
+preset or data folders sitting beside it. For most people, sending the
+settings-only profile and letting the other end install the (free) plugins
+themselves is the better route.
 
 ## Soak-testing a new machine
 

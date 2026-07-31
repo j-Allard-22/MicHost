@@ -795,9 +795,9 @@ juce::String AudioEngine::getMonitorWarning() const
     return {};
 }
 
-void AudioEngine::saveChain()
+std::unique_ptr<juce::XmlElement> AudioEngine::createChainXml() const
 {
-    juce::XmlElement chainXml ("CHAIN");
+    auto chainXml = std::make_unique<juce::XmlElement> ("CHAIN");
 
     for (int i = 0; i < getNumPlugins(); ++i)
     {
@@ -809,7 +809,7 @@ void AudioEngine::saveChain()
             // so disabling a missing slot survives a restart.
             auto* copy = new juce::XmlElement (*unloaded);
             copy->setAttribute ("bypassed", chain[(size_t) i].bypassed);
-            chainXml.addChildElement (copy);
+            chainXml->addChildElement (copy);
             continue;
         }
 
@@ -817,7 +817,7 @@ void AudioEngine::saveChain()
         if (instance == nullptr)
             continue;
 
-        auto* slot = chainXml.createNewChildElement ("SLOT");
+        auto* slot = chainXml->createNewChildElement ("SLOT");
         slot->setAttribute ("bypassed", chain[(size_t) i].bypassed);
         slot->addChildElement (instance->getPluginDescription().createXml().release());
 
@@ -826,7 +826,235 @@ void AudioEngine::saveChain()
         slot->setAttribute ("state", state.toBase64Encoding());
     }
 
-    props.setValue ("chain", &chainXml);
+    return chainXml;
+}
+
+void AudioEngine::saveChain()
+{
+    props.setValue ("chain", createChainXml().get());
+}
+
+std::optional<juce::PluginDescription> AudioEngine::findLocalMatch (const juce::PluginDescription& saved) const
+{
+    // The saved path is machine-local, so it cannot be the key. Neither can
+    // PluginDescription::createIdentifierString()/isDuplicateOf() - despite the
+    // former's doc comment promising machine-independence, both hash
+    // fileOrIdentifier. The portable identity is format + uniqueId.
+    juce::AudioPluginFormat* format = nullptr;
+
+    for (auto* candidate : formatManager.getFormats())
+        if (candidate->getName() == saved.pluginFormatName)
+            format = candidate;
+
+    if (format == nullptr)
+        return {};
+
+    auto matchesId = [&saved] (const juce::PluginDescription& local)
+    {
+        return (saved.uniqueId != 0 && local.uniqueId == saved.uniqueId)
+            || (saved.deprecatedUid != 0 && local.deprecatedUid == saved.deprecatedUid);
+    };
+
+    std::optional<juce::PluginDescription> fallback;
+
+    for (auto& local : knownPlugins.getTypesForFormat (*format))
+    {
+        // The saved path has already been tried and failed; skip it.
+        if (local.fileOrIdentifier == saved.fileOrIdentifier || ! matchesId (local))
+            continue;
+
+        // A VST3 bundle can hold several classes and is resolved by name AND uid,
+        // so prefer a candidate that also matches by name when there is a choice.
+        if (local.name == saved.name)
+            return local;
+
+        if (! fallback.has_value())
+            fallback = local;
+    }
+
+    return fallback;
+}
+
+juce::String AudioEngine::describeMissingPlugin (const juce::PluginDescription& saved,
+                                                 const juce::String& formatManagerError) const
+{
+    // createPluginInstance answers "No compatible plug-in format exists for this
+    // plug-in" for a path that simply is not there, because findFormatForDescription
+    // gates on fileMightContainThisPluginType -> File::exists(). Say what actually
+    // happened instead of repeating that.
+    bool formatIsHosted = false;
+
+    for (auto* format : formatManager.getFormats())
+        if (format->getName() == saved.pluginFormatName)
+            formatIsHosted = true;
+
+    if (! formatIsHosted)
+        return saved.pluginFormatName + " plugins are not supported by this build of MicHost";
+
+    if (! formatManager.doesPluginStillExist (saved))
+        return "not installed here (looked for " + saved.fileOrIdentifier + ")";
+
+    return formatManagerError;
+}
+
+std::unique_ptr<juce::AudioPluginInstance> AudioEngine::resolveInstance (const juce::PluginDescription& saved,
+                                                                        juce::PluginDescription& resolved,
+                                                                        SlotOutcome& outcome)
+{
+    resolved = saved;
+
+    // Our native NVIDIA node is saved with a sentinel identifier (it has no real
+    // plugin format to instantiate from); construct it directly rather than
+    // handing the description to the format manager (which would fail and demote
+    // it to a "missing" slot).
+    if (saved.fileOrIdentifier == NvAfxDenoiserProcessor::kIdentifier)
+    {
+        outcome.kind = SlotOutcome::Kind::internalNode;
+        outcome.name = "NVIDIA Noise Removal";
+        outcome.detail = NvAfxLoader::get().isAvailable()
+                            ? "built into MicHost"
+                            : "built into MicHost (NVIDIA SDK not available here - passes audio through)";
+
+        return std::make_unique<NvAfxDenoiserProcessor>();
+    }
+
+    juce::String error;
+
+    if (auto instance = formatManager.createPluginInstance (saved, preferredSampleRate(),
+                                                            preferredBlockSize(), error))
+    {
+        outcome.kind = SlotOutcome::Kind::loaded;
+        outcome.name = saved.name;
+        outcome.detail = saved.fileOrIdentifier;
+        return instance;
+    }
+
+    // The saved path did not resolve - look for the same plugin elsewhere on THIS
+    // machine before giving up. This is what makes a chain survive both an import
+    // from another machine and a plugin being moved on this one.
+    if (auto local = findLocalMatch (saved))
+    {
+        juce::String relinkError;
+
+        if (auto instance = formatManager.createPluginInstance (*local, preferredSampleRate(),
+                                                                 preferredBlockSize(), relinkError))
+        {
+            resolved = *local;
+            outcome.kind = SlotOutcome::Kind::relinked;
+            outcome.name = local->name;
+            outcome.detail = saved.fileOrIdentifier + " -> " + local->fileOrIdentifier;
+
+            if (saved.version.isNotEmpty() && local->version != saved.version)
+                outcome.detail += " (version " + saved.version + " -> " + local->version
+                                + " - check its settings)";
+
+            return instance;
+        }
+
+        error = relinkError;
+    }
+
+    outcome.kind = SlotOutcome::Kind::missing;
+    outcome.name = saved.name;
+    outcome.detail = describeMissingPlugin (saved, error);
+    return nullptr;
+}
+
+bool AudioEngine::applySlotState (juce::AudioPluginInstance& instance,
+                                  const juce::PluginDescription& resolved,
+                                  const juce::String& base64, bool verifyIdentity, juce::String& why)
+{
+    juce::MemoryBlock state;
+
+    if (! michost::profile::decodeStateBlob (base64, state, why))
+        return false;
+
+    if (state.getSize() == 0)
+        return true;   // nothing was saved for this plugin
+
+    // Only when the plugin came from somewhere other than the path the settings
+    // were saved against. VST2 state is an FXB chunk whose loader checks the magic
+    // but not the plugin id, so mismatched bytes would be handed to the plugin's
+    // own parser; a same-path load cannot be mismatched and is left alone.
+    if (verifyIdentity && resolved.pluginFormatName == "VST"
+        && ! michost::profile::vst2ChunkMatchesUid (state, resolved.uniqueId, why))
+        return false;
+
+    instance.setStateInformation (state.getData(), (int) state.getSize());
+    return true;
+}
+
+std::pair<AudioEngine::Slot, AudioEngine::SlotOutcome>
+AudioEngine::makeSlotFromXml (const juce::XmlElement& slotXml,
+                              juce::AudioProcessorGraph::UpdateKind updateKind)
+{
+    SlotOutcome outcome;
+
+    // Defaults false for older configs written before the bypass feature.
+    const bool bypassed = slotXml.getBoolAttribute ("bypassed", false);
+
+    juce::PluginDescription saved;
+    bool parsed = false;
+
+    for (auto* child : slotXml.getChildIterator())
+        if (saved.loadFromXml (*child))
+        {
+            parsed = true;
+            break;
+        }
+
+    if (! parsed)
+    {
+        // Unparseable slot: keep it as data rather than dropping it.
+        outcome.kind = SlotOutcome::Kind::unparseable;
+        outcome.name = "Unknown plugin";
+        outcome.detail = "the saved slot carries no readable plugin description";
+
+        return { Slot { {}, outcome.name, std::make_unique<juce::XmlElement> (slotXml), bypassed },
+                 std::move (outcome) };
+    }
+
+    juce::PluginDescription resolved;
+    auto instance = resolveInstance (saved, resolved, outcome);
+
+    if (instance == nullptr)
+        return { Slot { {}, outcome.name, std::make_unique<juce::XmlElement> (slotXml), bypassed },
+                 std::move (outcome) };
+
+    juce::String why;
+    const bool relinked = outcome.kind == SlotOutcome::Kind::relinked;
+
+    if (! applySlotState (*instance, resolved, slotXml.getStringAttribute ("state"), relinked, why))
+        outcome.detail += " - loaded with DEFAULT settings: " + why;
+
+    auto name = outcome.name;
+
+    if (auto node = graph.addNode (std::move (instance), std::nullopt, updateKind))
+        return { Slot { node->nodeID, name, nullptr, bypassed }, std::move (outcome) };
+
+    outcome.kind = SlotOutcome::Kind::graphRejected;
+    outcome.detail = "the graph could not accept the plugin";
+    return { Slot {}, std::move (outcome) };
+}
+
+juce::String AudioEngine::describeOutcome (const SlotOutcome& outcome)
+{
+    auto label = [&outcome]() -> const char*
+    {
+        switch (outcome.kind)
+        {
+            case SlotOutcome::Kind::loaded:        return "ok      ";
+            case SlotOutcome::Kind::internalNode:  return "ok      ";
+            case SlotOutcome::Kind::relinked:      return "relinked";
+            case SlotOutcome::Kind::missing:       return "MISSING ";
+            case SlotOutcome::Kind::unparseable:   return "UNKNOWN ";
+            case SlotOutcome::Kind::graphRejected: return "REJECTED";
+        }
+
+        return "?       ";
+    }();
+
+    return juce::String (label) + "  " + outcome.name + "  -  " + outcome.detail;
 }
 
 void AudioEngine::restoreChain()
@@ -835,63 +1063,19 @@ void AudioEngine::restoreChain()
     if (chainXml == nullptr)
         return;
 
-    for (auto* slot : chainXml->getChildWithTagNameIterator ("SLOT"))
+    for (auto* slotXml : chainXml->getChildWithTagNameIterator ("SLOT"))
     {
-        // Defaults false for older configs written before the bypass feature.
-        const bool bypassed = slot->getBoolAttribute ("bypassed", false);
+        auto [slot, outcome] = makeSlotFromXml (*slotXml, juce::AudioProcessorGraph::UpdateKind::sync);
 
-        juce::PluginDescription desc;
-        bool loaded = false;
+        // A plugin that loaded from its own saved path is the boring case; log
+        // everything else, since it is what a soak-test reader wants to see.
+        if (outcome.kind != SlotOutcome::Kind::loaded && outcome.kind != SlotOutcome::Kind::internalNode)
+            michost::log ("Restore: " + describeOutcome (outcome));
 
-        for (auto* child : slot->getChildIterator())
-            if (desc.loadFromXml (*child))
-            {
-                loaded = true;
-                break;
-            }
-
-        if (! loaded)
-        {
-            // Unparseable slot: keep it as data rather than dropping it.
-            chain.push_back ({ {}, "Unknown plugin", std::make_unique<juce::XmlElement> (*slot), bypassed });
+        if (outcome.kind == SlotOutcome::Kind::graphRejected)
             continue;
-        }
 
-        // Our native NVIDIA node is saved with a sentinel identifier (it has no
-        // real plugin format to instantiate from); construct it directly rather
-        // than handing the description to the format manager (which would fail
-        // and demote it to a "missing" slot).
-        if (desc.fileOrIdentifier == NvAfxDenoiserProcessor::kIdentifier)
-        {
-            auto processor = std::make_unique<NvAfxDenoiserProcessor>();
-
-            juce::MemoryBlock state;
-            if (state.fromBase64Encoding (slot->getStringAttribute ("state")) && state.getSize() > 0)
-                processor->setStateInformation (state.getData(), (int) state.getSize());
-
-            if (auto node = graph.addNode (std::move (processor)))
-                chain.push_back ({ node->nodeID, "NVIDIA Noise Removal", nullptr, bypassed });
-
-            continue;
-        }
-
-        juce::String error;
-        auto instance = formatManager.createPluginInstance (desc, preferredSampleRate(),
-                                                            preferredBlockSize(), error);
-        if (instance == nullptr)
-        {
-            michost::log ("Could not restore \"" + desc.name + "\": " + error);
-            chain.push_back ({ {}, desc.name, std::make_unique<juce::XmlElement> (*slot), bypassed });
-            continue;
-        }
-
-        juce::MemoryBlock state;
-        if (state.fromBase64Encoding (slot->getStringAttribute ("state")) && state.getSize() > 0)
-            instance->setStateInformation (state.getData(), (int) state.getSize());
-
-        auto name = desc.name;
-        if (auto node = graph.addNode (std::move (instance)))
-            chain.push_back ({ node->nodeID, name, nullptr, bypassed });
+        chain.push_back (std::move (slot));
     }
 }
 
@@ -930,4 +1114,527 @@ int AudioEngine::preferredBlockSize() const
 juce::File AudioEngine::getDeadMansPedalFile() const
 {
     return props.getFile().getSiblingFile ("plugin-scan-crash.txt");
+}
+
+//==============================================================================
+// Profile export / import.
+
+michost::profile::Payload AudioEngine::currentProfilePayload() const
+{
+    michost::profile::Payload payload;
+
+    payload.chain          = createChainXml();
+    payload.monitorEnabled = isMonitoringEnabled();
+    payload.monitorGain    = getMonitorGain();
+
+    for (auto* format : formatManager.getFormats())
+    {
+        const auto name = format->getName();
+
+        if (name != "VST3" && name != "VST")
+            continue;
+
+        auto& target = name == "VST3" ? payload.searchPathsVst3 : payload.searchPathsVst;
+        auto paths = juce::PluginListComponent::getLastSearchPath (const_cast<juce::PropertiesFile&> (props),
+                                                                   *format);
+
+        for (int i = 0; i < paths.getNumPaths(); ++i)
+            target.addIfNotAlreadyThere (paths[i].getFullPathName());
+    }
+
+    return payload;
+}
+
+michost::profile::BundlePlan AudioEngine::planBundleForCurrentChain() const
+{
+    auto chainXml = createChainXml();
+    return michost::profile::planBundle (*chainXml);
+}
+
+juce::Result AudioEngine::exportProfile (const juce::File& destination, bool includePluginBinaries) const
+{
+    auto payload = currentProfilePayload();
+    auto document = michost::profile::buildDocument (payload, MICHOST_VERSION);
+
+    michost::profile::BundlePlan plan;
+
+    if (includePluginBinaries)
+    {
+        plan = michost::profile::planBundle (*payload.chain);
+        michost::profile::addBundleIndex (*document, plan);
+    }
+
+    auto text = michost::profile::toText (*document,
+                                          michost::profile::makeManifestComment (*payload.chain,
+                                                                                 MICHOST_VERSION));
+
+    auto result = includePluginBinaries
+                    ? michost::profile::writeBundleToFile (destination, text, plan)
+                    : michost::profile::writeToFile (destination, text);
+
+    michost::log (result.wasOk()
+                    ? "Exported profile to " + destination.getFullPathName()
+                      + (includePluginBinaries ? " (with " + juce::String (plan.items.size())
+                                                 + " plugin binaries)" : "")
+                    : "Profile export failed: " + result.getErrorMessage());
+    return result;
+}
+
+juce::StringArray AudioEngine::exportedChainSummary() const
+{
+    auto chainXml = createChainXml();
+    return michost::profile::describeRequiredPlugins (*chainXml);
+}
+
+juce::Result AudioEngine::previewProfile (const juce::File& source, ProfilePreview& preview) const
+{
+    // Document only: a preview must not unpack anything or write to disk.
+    auto loaded = michost::profile::loadDocument (source);
+
+    if (loaded.error.isNotEmpty())
+        return juce::Result::fail (loaded.error);
+
+    preview.writtenByAppVersion = loaded.writtenByAppVersion;
+    preview.createdOn           = loaded.createdOn;
+
+    int index = 0;
+
+    for (auto* slotXml : loaded.payload.chain->getChildWithTagNameIterator ("SLOT"))
+    {
+        ++index;
+        ++preview.slots;
+
+        juce::PluginDescription saved;
+        bool parsed = false;
+
+        for (auto* child : slotXml->getChildIterator())
+            if (saved.loadFromXml (*child))
+            {
+                parsed = true;
+                break;
+            }
+
+        juce::String line;
+        line << juce::String (index).paddedLeft (' ', 2) << ". ";
+
+        if (! parsed)
+        {
+            ++preview.willMiss;
+            line << "UNKNOWN   this slot carries no readable plugin description";
+        }
+        else if (saved.fileOrIdentifier == NvAfxDenoiserProcessor::kIdentifier)
+        {
+            ++preview.willLoad;
+            line << "ok        NVIDIA Noise Removal";
+
+            if (! NvAfxLoader::get().isAvailable())
+                line << "  (NVIDIA SDK not installed here - it will pass audio through)";
+        }
+        else if (formatManager.doesPluginStillExist (saved))
+        {
+            ++preview.willLoad;
+            line << "ok        " << saved.name;
+        }
+        else if (auto local = findLocalMatch (saved))
+        {
+            ++preview.willRelink;
+            line << "relink    " << saved.name << "  ->  " << local->fileOrIdentifier;
+        }
+        else if (loaded.bundledPluginKeys.contains (michost::profile::bundleKeyFor (saved.pluginFormatName,
+                                                                                    saved.uniqueId,
+                                                                                    saved.deprecatedUid)))
+        {
+            ++preview.willLoad;
+            line << "install   " << saved.name << "  (comes with this profile)";
+        }
+        else
+        {
+            ++preview.willMiss;
+            line << "MISSING   " << saved.name << " (" << saved.pluginFormatName;
+
+            if (saved.manufacturerName.isNotEmpty())
+                line << ", " << saved.manufacturerName;
+
+            line << ") - " << describeMissingPlugin (saved, "could not be loaded");
+        }
+
+        if (slotXml->getBoolAttribute ("bypassed", false))
+            line << "   [disabled]";
+
+        preview.lines.add (line);
+    }
+
+    return juce::Result::ok();
+}
+
+void AudioEngine::teardownChain()
+{
+    for (auto& slot : chain)
+    {
+        if (slot.unloadedXml != nullptr)
+            continue;
+
+        // Editor windows hold a pointer into the node's processor; close them
+        // first, exactly as removePlugin() does.
+        if (onPluginRemoved)
+            onPluginRemoved (slot.nodeID);
+
+        graph.removeNode (slot.nodeID, juce::AudioProcessorGraph::UpdateKind::async);
+    }
+
+    chain.clear();
+}
+
+void AudioEngine::mergeSearchPaths (const juce::StringArray& vst3, const juce::StringArray& vst,
+                                    ProfileSummary& summary)
+{
+    for (auto* format : formatManager.getFormats())
+    {
+        const auto name = format->getName();
+
+        if (name != "VST3" && name != "VST")
+            continue;
+
+        const auto& incoming = name == "VST3" ? vst3 : vst;
+
+        if (incoming.isEmpty())
+            continue;
+
+        auto paths = juce::PluginListComponent::getLastSearchPath (props, *format);
+        int added = 0, skipped = 0;
+
+        for (auto& directory : incoming)
+        {
+            // Folders from the exporting machine mostly do not exist here, and
+            // adding them would only fill the scan dialog with dead entries.
+            const juce::File folder (directory);
+
+            if (! folder.isDirectory())
+            {
+                ++skipped;
+                continue;
+            }
+
+            const auto before = paths.getNumPaths();
+            paths.addIfNotAlreadyThere (folder);
+
+            if (paths.getNumPaths() > before)
+                ++added;
+        }
+
+        if (added > 0)
+            juce::PluginListComponent::setLastSearchPath (props, *format, paths);
+
+        if (added > 0 || skipped > 0)
+            summary.lines.add ("        " + name + " scan folders: " + juce::String (added) + " added, "
+                               + juce::String (skipped) + " skipped (not present on this machine)");
+    }
+}
+
+void AudioEngine::applyProfilePrefs (bool monitorEnabled, float monitorGain)
+{
+    // A profile is untrusted input and setMonitorGain() does not clamp, so an
+    // out-of-range value would go straight to the monitor output the next time
+    // monitoring arms.
+    setMonitorGain (juce::jlimit (0.0f, 1.0f, monitorGain));
+    setMonitoringEnabled (monitorEnabled);   // still refuses to arm unsafely
+}
+
+void AudioEngine::noteResolvedPlugin (int chainIndex, const SlotOutcome& outcome)
+{
+    if (outcome.kind != SlotOutcome::Kind::loaded && outcome.kind != SlotOutcome::Kind::relinked)
+        return;
+
+    // So the "Add..." menu offers what the profile brought in, without a rescan.
+    if (auto* instance = getPluginInstance (chainIndex))
+        knownPlugins.addType (instance->getPluginDescription());
+}
+
+juce::File AudioEngine::importStagingDirectory() const
+{
+    return props.getFile().getSiblingFile ("import-staging");
+}
+
+void AudioEngine::installBundledBinaries (const michost::profile::LoadResult& loaded, ProfileSummary& summary)
+{
+    if (loaded.binaries.isEmpty())
+        return;
+
+    // The per-user VST3 folder is already on JUCE's default search path and needs
+    // no administrator rights, unlike C:\Program Files\Common Files\VST3.
+    const auto vst3Dir = juce::File::getSpecialLocation (juce::File::windowsLocalAppData)
+                             .getChildFile ("Programs").getChildFile ("Common").getChildFile ("VST3");
+    const auto vstDir  = props.getFile().getSiblingFile ("VstPlugins");
+
+    int installed = 0;
+
+    for (auto& staged : loaded.binaries)
+    {
+        // Already installed here? Then nothing needs copying - which also means
+        // nothing needs redistributing.
+        juce::PluginDescription probe;
+        probe.pluginFormatName = staged.format;
+        probe.name             = staged.name;
+        probe.uniqueId         = staged.uniqueId;
+        probe.deprecatedUid    = staged.deprecatedUid;
+
+        if (auto local = findLocalMatch (probe))
+            if (formatManager.doesPluginStillExist (*local))
+            {
+                summary.lines.add ("        " + staged.name + " - already installed here, not copied");
+                continue;
+            }
+
+        const auto targetDir = staged.format == "VST3" ? vst3Dir : vstDir;
+        const auto target    = targetDir.getChildFile (staged.staged.getFileName());
+
+        if (! targetDir.createDirectory()
+            || ! (staged.isDirectory ? staged.staged.copyDirectoryTo (target)
+                                     : staged.staged.copyFileTo (target)))
+        {
+            summary.lines.add ("        " + staged.name + " - could NOT be installed into "
+                               + targetDir.getFullPathName() + "; install it by hand");
+            continue;
+        }
+
+        ++installed;
+
+        // Teach the local plugin list about what we just installed, so the chain's
+        // own slot resolves it by identity a moment from now. This probes the
+        // plugin in-process, exactly as restoring a chain already does.
+        michost::log ("Import: probing installed plugin " + target.getFullPathName());
+
+        int found = 0;
+
+        for (auto* format : formatManager.getFormats())
+        {
+            if (format->getName() != staged.format)
+                continue;
+
+            juce::OwnedArray<juce::PluginDescription> types;
+            format->findAllTypesForFile (types, target.getFullPathName());
+
+            for (auto* type : types)
+            {
+                knownPlugins.addType (*type);
+                ++found;
+            }
+        }
+
+        summary.lines.add ("        " + staged.name + " - installed to " + target.getFullPathName()
+                           + (found > 0 ? juce::String()
+                                        : juce::String (" (scan it with \"Manage Plugins...\" if it does not appear)")));
+    }
+
+    if (installed > 0)
+        mergeSearchPaths ({ vst3Dir.getFullPathName() }, { vstDir.getFullPathName() }, summary);
+}
+
+juce::Result AudioEngine::importProfile (const juce::File& source, ProfileSummary& summary)
+{
+    const auto staging = importStagingDirectory();
+    auto loaded = michost::profile::loadForImport (source, staging);
+
+    if (loaded.error.isNotEmpty())
+    {
+        staging.deleteRecursively();
+        michost::log ("Profile import refused (" + source.getFileName() + "): " + loaded.error);
+        return juce::Result::fail (loaded.error);
+    }
+
+    const auto startMs = juce::Time::getMillisecondCounterHiRes();
+
+    michost::log ("Importing profile \"" + source.getFileName() + "\" (written by MicHost "
+                  + (loaded.writtenByAppVersion.isEmpty() ? juce::String ("?") : loaded.writtenByAppVersion)
+                  + " on " + loaded.createdOn + ")");
+
+    // Always undoable: the current chain goes to a timestamped profile, flushed to
+    // disk BEFORE anything is torn down. A failure here is worth reporting but not
+    // worth refusing the import over.
+    summary.backup = writeChainBackup();
+
+    summary.lines.add (summary.backup != juce::File()
+                           ? "        your previous chain was saved to " + summary.backup.getFileName()
+                           : "        WARNING: the pre-import backup could not be written");
+
+    mergeSearchPaths (loaded.payload.searchPathsVst3, loaded.payload.searchPathsVst, summary);
+
+    // Before the chain is rebuilt, so a bundled plugin is on disk and in the
+    // plugin list by the time its slot looks for it.
+    installBundledBinaries (loaded, summary);
+
+    teardownChain();
+
+    for (auto* slotXml : loaded.payload.chain->getChildWithTagNameIterator ("SLOT"))
+    {
+        // Async throughout: the whole import is one message-thread call, so the
+        // audio thread sees a single topology swap rather than one per slot.
+        auto [slot, outcome] = makeSlotFromXml (*slotXml, juce::AudioProcessorGraph::UpdateKind::async);
+
+        ++summary.slots;
+
+        switch (outcome.kind)
+        {
+            case SlotOutcome::Kind::loaded:
+            case SlotOutcome::Kind::internalNode:  ++summary.loaded;   break;
+            case SlotOutcome::Kind::relinked:      ++summary.relinked; break;
+            case SlotOutcome::Kind::missing:
+            case SlotOutcome::Kind::unparseable:
+            case SlotOutcome::Kind::graphRejected: ++summary.missing;  break;
+        }
+
+        summary.lines.add (describeOutcome (outcome));
+        michost::log ("Import: " + describeOutcome (outcome));
+
+        if (outcome.kind == SlotOutcome::Kind::graphRejected)
+            continue;
+
+        chain.push_back (std::move (slot));
+        noteResolvedPlugin ((int) chain.size() - 1, outcome);
+    }
+
+    applyProfilePrefs (loaded.payload.monitorEnabled, loaded.payload.monitorGain);
+
+    rebuildConnections();
+    saveChain();
+    props.saveIfNeeded();
+
+    if (onChainChanged)
+        onChainChanged();
+
+    staging.deleteRecursively();
+
+    michost::log ("Import finished: " + juce::String (summary.slots) + " slots, "
+                  + juce::String (summary.loaded) + " loaded, " + juce::String (summary.relinked)
+                  + " relinked, " + juce::String (summary.missing) + " missing, in "
+                  + juce::String (juce::Time::getMillisecondCounterHiRes() - startMs, 0) + " ms");
+
+    return juce::Result::ok();
+}
+
+int AudioEngine::getNumMissingSlots() const
+{
+    int total = 0;
+
+    for (auto& slot : chain)
+        if (slot.unloadedXml != nullptr)
+            ++total;
+
+    return total;
+}
+
+bool AudioEngine::rebuildSlotInPlace (int index, SlotOutcome& outcome)
+{
+    if (! juce::isPositiveAndBelow (index, (int) chain.size()))
+        return false;
+
+    auto& slot = chain[(size_t) index];
+
+    if (slot.unloadedXml == nullptr)
+    {
+        outcome.name = slot.name;
+        outcome.detail = "already loaded";
+        return false;
+    }
+
+    auto [rebuilt, result] = makeSlotFromXml (*slot.unloadedXml,
+                                              juce::AudioProcessorGraph::UpdateKind::async);
+    outcome = std::move (result);
+
+    if (outcome.kind != SlotOutcome::Kind::loaded
+        && outcome.kind != SlotOutcome::Kind::internalNode
+        && outcome.kind != SlotOutcome::Kind::relinked)
+        return false;
+
+    chain[(size_t) index] = std::move (rebuilt);
+    noteResolvedPlugin (index, outcome);
+    michost::log ("Relink: " + describeOutcome (outcome));
+    return true;
+}
+
+bool AudioEngine::relinkSlot (int index, juce::String& detail)
+{
+    SlotOutcome outcome;
+    const bool relinked = rebuildSlotInPlace (index, outcome);
+
+    detail = outcome.detail;
+
+    if (! relinked)
+        return false;
+
+    rebuildConnections();
+    saveChain();
+
+    if (onChainChanged)
+        onChainChanged();
+
+    return true;
+}
+
+int AudioEngine::relinkMissingSlots (ProfileSummary& summary)
+{
+    int recovered = 0;
+
+    for (int i = 0; i < (int) chain.size(); ++i)
+    {
+        if (chain[(size_t) i].unloadedXml == nullptr)
+            continue;
+
+        SlotOutcome outcome;
+
+        if (rebuildSlotInPlace (i, outcome))
+            ++recovered;
+
+        ++summary.slots;
+        summary.lines.add (describeOutcome (outcome));
+    }
+
+    if (recovered > 0)
+    {
+        rebuildConnections();
+        saveChain();
+
+        if (onChainChanged)
+            onChainChanged();
+    }
+
+    summary.loaded = recovered;
+    summary.missing = summary.slots - recovered;
+    return recovered;
+}
+
+juce::File AudioEngine::writeChainBackup()
+{
+    auto payload = currentProfilePayload();
+    auto document = michost::profile::buildDocument (payload, MICHOST_VERSION);
+
+    auto destination = props.getFile().getSiblingFile (
+        "backup-" + juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S")
+        + michost::profile::kFileSuffix);
+
+    auto text = michost::profile::toText (*document,
+                                          michost::profile::makeManifestComment (*payload.chain,
+                                                                                 MICHOST_VERSION));
+
+    if (! michost::profile::writeToFile (destination, text).wasOk())
+        return {};
+
+    pruneChainBackups (10);
+    return destination;
+}
+
+void AudioEngine::pruneChainBackups (int keepNewest)
+{
+    auto backups = props.getFile().getParentDirectory()
+                       .findChildFiles (juce::File::findFiles, false,
+                                        juce::String ("backup-*") + michost::profile::kFileSuffix);
+
+    if (backups.size() <= keepNewest)
+        return;
+
+    // Names are timestamped, so lexical order is chronological order.
+    backups.sort();
+
+    for (int i = 0; i < backups.size() - keepNewest; ++i)
+        backups[i].deleteFile();
 }

@@ -116,13 +116,16 @@ MainComponent::MainComponent (AudioEngine& engineToUse)
     monitorWarningLabel.setJustificationType (juce::Justification::centredLeft);
     monitorWarningLabel.setColour (juce::Label::textColourId, juce::Colours::orangered);
 
-    for (auto* button : { &addButton, &removeButton, &upButton, &downButton, &editorButton, &managerButton, &bypassButton })
+    for (auto* button : { &addButton, &removeButton, &upButton, &downButton, &editorButton,
+                          &managerButton, &bypassButton, &exportButton, &importButton })
         addAndMakeVisible (*button);
 
     addButton.onClick     = [this] { showAddPluginMenu(); };
     removeButton.onClick  = [this] { engine.removePlugin (chainList.getSelectedRow()); };
     editorButton.onClick  = [this] { openEditorForRow (chainList.getSelectedRow()); };
     managerButton.onClick = [this] { showPluginManager(); };
+    exportButton.onClick  = [this] { showExportMenu(); };
+    importButton.onClick  = [this] { importProfile(); };
 
     bypassButton.onClick = [this]
     {
@@ -201,9 +204,16 @@ MainComponent::~MainComponent()
     engine.onPluginRemoved = nullptr;
     engine.selectorHasFocus = nullptr;
 
+    // The timer must be dead before the FileChooser goes: ~FileChooser pumps the
+    // system message queue while it waits for the native dialog thread, and
+    // juce::Timer's own destructor does not run until after this body.
+    stopTimer();
+    fileChooser.reset();
+
     // The Manage Plugins dialog references the engine's format manager and
     // plugin list; it must die before the engine does (MainWindow is destroyed
     // before AudioEngine::shutdown in the app's shutdown sequence).
+    profileReportDialog.deleteAndZero();
     pluginManagerDialog.deleteAndZero();
     editorWindows.clear();
 }
@@ -246,6 +256,8 @@ void MainComponent::resized()
 
     auto row3 = controls.removeFromTop (32);
     bypassButton.setBounds (row3.removeFromLeft (row3.getWidth() / 3).reduced (2));
+    exportButton.setBounds (row3.removeFromLeft (row3.getWidth() / 2).reduced (2));
+    importButton.setBounds (row3.reduced (2));
 
     autostartToggle.setBounds (controls.removeFromTop (30).reduced (2));
 
@@ -305,7 +317,12 @@ void MainComponent::paintListBoxItem (int row, juce::Graphics& g, int width, int
 
 void MainComponent::listBoxItemDoubleClicked (int row, const juce::MouseEvent&)
 {
-    openEditorForRow (row);
+    // A missing slot has no editor to open, and re-finding its plugin is the only
+    // thing anyone wants from it.
+    if (engine.isSlotMissing (row))
+        relinkRow (row);
+    else
+        openEditorForRow (row);
 }
 
 void MainComponent::selectedRowsChanged (int)
@@ -373,6 +390,19 @@ void MainComponent::timerCallback()
     statusLabel.setText (status, juce::dontSendNotification);
     warningLabel.setText (warning, juce::dontSendNotification);
     monitorWarningLabel.setText (engine.getMonitorWarning(), juce::dontSendNotification);
+
+    // A scan rewrites the plugin list from a pool thread; importing or exporting
+    // across it would race that. The dialog being open is the whole scan window.
+    const bool managerOpen = pluginManagerDialog != nullptr;
+    exportButton.setEnabled (! managerOpen);
+    importButton.setEnabled (! managerOpen);
+
+    // "Install it, scan for it, re-link it" is one workflow; closing the scan
+    // dialog is where the user already is when the last step becomes possible.
+    if (pluginManagerWasOpen && ! managerOpen)
+        offerRelinkAfterScan();
+
+    pluginManagerWasOpen = managerOpen;
 }
 
 //==============================================================================
@@ -483,6 +513,326 @@ void MainComponent::showPluginManager()
     options.resizable = true;
 
     pluginManagerDialog = options.launchAsync();
+}
+
+//==============================================================================
+void MainComponent::showExportMenu()
+{
+    enum { settingsOnlyId = 1, withBinariesId = 2 };
+
+    juce::PopupMenu menu;
+    menu.addItem (settingsOnlyId, "Settings only  (the chain and its settings)");
+    menu.addItem (withBinariesId, "Settings + plugin binaries  (a much larger file)");
+
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&exportButton),
+                        [safeThis = juce::Component::SafePointer<MainComponent> (this)] (int result)
+                        {
+                            if (safeThis == nullptr || result == 0)
+                                return;
+
+                            if (result == settingsOnlyId)
+                                safeThis->runExport (false);
+                            else
+                                safeThis->confirmBundleExport();
+                        });
+}
+
+void MainComponent::confirmBundleExport()
+{
+    auto plan = engine.planBundleForCurrentChain();
+
+    if (plan.items.isEmpty())
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
+                                                "Nothing to bundle",
+                                                "None of this chain's plugins are files MicHost can copy.");
+        return;
+    }
+
+    juce::String body;
+    body << "This copies " << plan.items.size() << " plugin binaries ("
+         << juce::File::descriptionOfSizeInBytes (plan.totalBytes) << ") into the profile:"
+         << juce::newLine << juce::newLine;
+
+    for (auto& item : plan.items)
+        body << "   " << item.name << "  -  " << item.source.getFullPathName() << juce::newLine;
+
+    if (! plan.skipped.isEmpty())
+        body << juce::newLine << "Not included: " << plan.skipped.joinIntoString ("; ") << juce::newLine;
+
+    body << juce::newLine
+         << "Three things this cannot fix:" << juce::newLine
+         << "  - Most plugin licences forbid passing the binaries on. This notice is" << juce::newLine
+         << "    disclosure, not permission - the decision is yours." << juce::newLine
+         << "  - Licensed plugins are usually tied to a machine, so a copy may run in" << juce::newLine
+         << "    demo mode or refuse to load on the other end." << juce::newLine
+         << "  - Only the plugin file is copied, not any presets or data folders" << juce::newLine
+         << "    sitting beside it, so some plugins will arrive incomplete.";
+
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                      .withIconType (juce::MessageBoxIconType::WarningIcon)
+                                      .withTitle ("Include the plugin binaries?")
+                                      .withMessage (body)
+                                      .withButton ("Include them")
+                                      .withButton ("Cancel")
+                                      .withAssociatedComponent (this),
+                                  [safeThis = juce::Component::SafePointer<MainComponent> (this)] (int chosen)
+                                  {
+                                      if (safeThis != nullptr && chosen == 1)
+                                          safeThis->runExport (true);
+                                  });
+}
+
+void MainComponent::runExport (bool includePluginBinaries)
+{
+    auto suggested = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                         .getChildFile (juce::String ("MicHost-chain") + michost::profile::kFileSuffix);
+
+    // Never reset the chooser from inside its own callback - overwrite it here,
+    // at the start of the next use, instead.
+    fileChooser = std::make_unique<juce::FileChooser> ("Export MicHost profile", suggested,
+                                                       michost::profile::kFileWildcard);
+
+    fileChooser->launchAsync (juce::FileBrowserComponent::saveMode
+                                  | juce::FileBrowserComponent::canSelectFiles
+                                  | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [safeThis = juce::Component::SafePointer<MainComponent> (this),
+                               includePluginBinaries]
+                              (const juce::FileChooser& chooser)
+                              {
+                                  if (safeThis == nullptr)
+                                      return;
+
+                                  auto destination = chooser.getResult();
+
+                                  if (destination == juce::File())
+                                      return;   // cancelled
+
+                                  if (destination.getFileExtension().isEmpty())
+                                      destination = destination.withFileExtension (michost::profile::kFileSuffix);
+
+                                  auto result = safeThis->engine.exportProfile (destination, includePluginBinaries);
+
+                                  if (! result.wasOk())
+                                  {
+                                      juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
+                                                                              "Could not export the profile",
+                                                                              result.getErrorMessage());
+                                      return;
+                                  }
+
+                                  juce::StringArray lines;
+                                  lines.add ("Saved to " + destination.getFullPathName());
+                                  lines.add ("");
+                                  lines.add ("It carries the chain, each plugin's settings, your plugin");
+                                  lines.add ("search folders and the monitor preferences - but no device");
+                                  lines.add ("selections, so importing it cannot change anyone's mic.");
+                                  lines.add ("");
+                                  lines.add ("Whoever imports it needs these plugins installed:");
+
+                                  auto payloadChain = safeThis->engine.exportedChainSummary();
+                                  for (auto& line : payloadChain)
+                                      lines.add ("   " + line);
+
+                                  safeThis->showProfileReport ("Profile exported", lines);
+                              });
+}
+
+void MainComponent::importProfile()
+{
+    fileChooser = std::make_unique<juce::FileChooser> ("Import MicHost profile",
+                                                       juce::File::getSpecialLocation (juce::File::userDocumentsDirectory),
+                                                       michost::profile::kFileWildcard);
+
+    fileChooser->launchAsync (juce::FileBrowserComponent::openMode
+                                  | juce::FileBrowserComponent::canSelectFiles,
+                              [safeThis = juce::Component::SafePointer<MainComponent> (this)]
+                              (const juce::FileChooser& chooser)
+                              {
+                                  if (safeThis == nullptr)
+                                      return;
+
+                                  auto source = chooser.getResult();
+
+                                  if (source == juce::File())
+                                      return;   // cancelled
+
+                                  safeThis->confirmAndImport (source);
+                              });
+}
+
+void MainComponent::confirmAndImport (const juce::File& source)
+{
+    // Work out what the import WOULD do before anything is torn down, so the
+    // user is answering a real question rather than a hypothetical one.
+    AudioEngine::ProfilePreview preview;
+    auto parsed = engine.previewProfile (source, preview);
+
+    if (! parsed.wasOk())
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
+                                                "Could not read that profile", parsed.getErrorMessage());
+        return;
+    }
+
+    juce::String body;
+    body << source.getFileName();
+
+    if (preview.writtenByAppVersion.isNotEmpty())
+        body << "  -  written by MicHost " << preview.writtenByAppVersion;
+
+    if (preview.createdOn.isNotEmpty())
+        body << " on " << preview.createdOn;
+
+    body << juce::newLine << juce::newLine
+         << preview.slots << " slots:  " << preview.willLoad << " load here, "
+         << preview.willRelink << " need re-linking, " << preview.willMiss << " missing"
+         << juce::newLine << juce::newLine
+         << preview.lines.joinIntoString ("\n")
+         << juce::newLine << juce::newLine;
+
+    if (preview.slots == 0)
+        body << "This profile has an EMPTY chain: importing it removes all "
+             << engine.getNumPlugins() << " of your plugins." << juce::newLine;
+    else
+        body << "Your current " << engine.getNumPlugins()
+             << "-plugin chain will be replaced." << juce::newLine;
+
+    body << "A backup of it is saved first, and importing that backup undoes this."
+         << juce::newLine << juce::newLine
+         << "Your microphone, cable and monitor devices are not touched.";
+
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                      .withIconType (juce::MessageBoxIconType::QuestionIcon)
+                                      .withTitle ("Import this profile?")
+                                      .withMessage (body)
+                                      .withButton ("Import")
+                                      .withButton ("Cancel")
+                                      .withAssociatedComponent (this),
+                                  [safeThis = juce::Component::SafePointer<MainComponent> (this), source]
+                                  (int chosen)
+                                  {
+                                      if (safeThis == nullptr || chosen != 1)
+                                          return;
+
+                                      AudioEngine::ProfileSummary summary;
+                                      auto result = safeThis->engine.importProfile (source, summary);
+
+                                      if (! result.wasOk())
+                                      {
+                                          juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
+                                                                                  "Could not import that profile",
+                                                                                  result.getErrorMessage());
+                                          return;
+                                      }
+
+                                      safeThis->refreshAfterChainReplaced();
+
+                                      juce::StringArray lines;
+                                      lines.add (juce::String (summary.slots) + " slots:  "
+                                                 + juce::String (summary.loaded) + " loaded, "
+                                                 + juce::String (summary.relinked) + " re-linked, "
+                                                 + juce::String (summary.missing) + " missing");
+                                      lines.add ("");
+                                      lines.addArray (summary.lines);
+
+                                      if (summary.missing > 0)
+                                      {
+                                          lines.add ("");
+                                          lines.add ("Missing plugins keep their slot and their settings. Install them,");
+                                          lines.add ("scan with \"Manage Plugins...\", and MicHost will offer to re-link.");
+                                      }
+
+                                      safeThis->showProfileReport ("Profile imported", lines);
+                                  });
+}
+
+void MainComponent::refreshAfterChainReplaced()
+{
+    // updateContent() alone would leave the old selection behind, with buttons
+    // enabled against a row that no longer exists.
+    chainList.deselectAllRows();
+    chainList.updateContent();
+    chainList.repaint();
+    updateButtons();
+}
+
+void MainComponent::showProfileReport (const juce::String& title, const juce::StringArray& lines)
+{
+    if (profileReportDialog != nullptr)
+        profileReportDialog.deleteAndZero();
+
+    auto* text = new juce::TextEditor();
+    text->setMultiLine (true, false);
+    text->setReadOnly (true);
+    text->setScrollbarsShown (true);
+    text->setCaretVisible (false);
+    text->setFont (juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 13.0f,
+                                                  juce::Font::plain)));
+    text->setText (lines.joinIntoString ("\n"), false);
+    text->setSize (720, 420);
+
+    juce::DialogWindow::LaunchOptions options;
+    options.content.setOwned (text);
+    options.dialogTitle = title;
+    options.dialogBackgroundColour = getLookAndFeel().findColour (juce::ResizableWindow::backgroundColourId);
+    options.escapeKeyTriggersCloseButton = true;
+    options.useNativeTitleBar = true;
+    options.resizable = true;
+
+    profileReportDialog = options.launchAsync();
+}
+
+void MainComponent::offerRelinkAfterScan()
+{
+    const auto missing = engine.getNumMissingSlots();
+
+    if (missing <= 0)
+        return;
+
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                      .withIconType (juce::MessageBoxIconType::QuestionIcon)
+                                      .withTitle ("Re-link missing plugins?")
+                                      .withMessage (juce::String (missing) + " slot(s) in your chain are still "
+                                                    "waiting for their plugin.\n\nLook for them again now?")
+                                      .withButton ("Re-link")
+                                      .withButton ("Not now")
+                                      .withAssociatedComponent (this),
+                                  [safeThis = juce::Component::SafePointer<MainComponent> (this)] (int chosen)
+                                  {
+                                      if (safeThis == nullptr || chosen != 1)
+                                          return;
+
+                                      AudioEngine::ProfileSummary summary;
+                                      const auto recovered = safeThis->engine.relinkMissingSlots (summary);
+
+                                      safeThis->refreshAfterChainReplaced();
+
+                                      juce::StringArray lines;
+                                      lines.add (juce::String (recovered) + " of " + juce::String (summary.slots)
+                                                 + " missing slot(s) came back with their settings.");
+                                      lines.add ("");
+                                      lines.addArray (summary.lines);
+
+                                      safeThis->showProfileReport ("Re-link", lines);
+                                  });
+}
+
+void MainComponent::relinkRow (int row)
+{
+    juce::String detail;
+
+    if (engine.relinkSlot (row, detail))
+    {
+        refreshAfterChainReplaced();
+        chainList.selectRow (row);
+        return;
+    }
+
+    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
+                                            "Still missing",
+                                            "MicHost could not find this plugin:\n\n" + detail
+                                            + "\n\nInstall it, then scan for it with \"Manage Plugins...\".");
 }
 
 void MainComponent::updateButtons()

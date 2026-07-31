@@ -43,6 +43,7 @@ target_sources(MicHost PRIVATE
     Source/MainComponent.cpp
     Source/RateMatchedBridge.cpp
     Source/RateMatchedStage.cpp
+    Source/Profile.cpp
     # NVIDIA Audio Effects (NvAFX) denoiser node. Runtime dynamic-load only:
     # no SDK gating, no include dirs, no link libs (see Source/NvAfxAbi.h).
     Source/NvAfxLoader.cpp

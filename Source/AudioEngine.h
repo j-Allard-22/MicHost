@@ -5,6 +5,10 @@
 
 #include <JuceHeader.h>
 
+#include <optional>
+#include <utility>
+
+#include "Profile.h"
 #include "RateMatchedBridge.h"
 
 namespace michost
@@ -130,6 +134,51 @@ public:
     juce::File getDeadMansPedalFile() const;
     juce::PropertiesFile& getProperties() noexcept { return props; }
 
+    //==========================================================================
+    // Profile export / import. A profile is the portable half of the settings -
+    // the chain and its plugin states, the plugin search folders, the monitor
+    // prefs - and never the device selections, so importing one can only change
+    // what the audio passes through, not where it comes from or goes to.
+    // All of this is message-thread only.
+
+    // Per-slot outcomes plus ready-to-show lines (also written to the log).
+    struct ProfileSummary
+    {
+        int slots = 0, loaded = 0, relinked = 0, missing = 0;
+        juce::StringArray lines;
+        juce::File backup;   // the pre-import backup, when one was written
+    };
+
+    // What an import WOULD do, worked out without touching the graph.
+    struct ProfilePreview
+    {
+        int slots = 0, willLoad = 0, willRelink = 0, willMiss = 0;
+        juce::StringArray lines;
+        juce::String writtenByAppVersion, createdOn;
+    };
+
+    juce::Result exportProfile (const juce::File& destination, bool includePluginBinaries) const;
+
+    // The "install these" list for the current chain, worded as the exported
+    // profile's own manifest words it.
+    juce::StringArray exportedChainSummary() const;
+
+    // What bundling the current chain's binaries would copy - so the confirm can
+    // name every file before the user agrees to redistribute it.
+    michost::profile::BundlePlan planBundleForCurrentChain() const;
+    juce::Result previewProfile (const juce::File& source, ProfilePreview&) const;
+    juce::Result importProfile (const juce::File& source, ProfileSummary&);
+
+    // Re-attempt resolution for slots being held as "missing" - after the user has
+    // installed and scanned the plugin. Returns how many came back.
+    int  getNumMissingSlots() const;
+    int  relinkMissingSlots (ProfileSummary&);
+    bool relinkSlot (int index, juce::String& detail);
+
+    // The current chain, written to a timestamped profile in %APPDATA%\MicHost.
+    // Returns {} if it could not be written. Import always calls this first.
+    juce::File writeChainBackup();
+
     std::function<void()> onChainChanged;                                     // message thread
     std::function<void (juce::AudioProcessorGraph::NodeID)> onPluginRemoved;  // called BEFORE the node dies
 
@@ -140,6 +189,16 @@ private:
         juce::String name;
         std::unique_ptr<juce::XmlElement> unloadedXml; // non-null = missing plugin; holds the saved SLOT verbatim
         bool bypassed = false;                         // user-disabled: kept in the graph but routed around
+    };
+
+    // What became of one slot when it was built from XML. Drives the restore log
+    // and the profile-import report; `detail` is user-facing.
+    struct SlotOutcome
+    {
+        enum class Kind { loaded, internalNode, relinked, missing, unparseable, graphRejected };
+
+        Kind kind = Kind::missing;
+        juce::String name, detail;
     };
 
     // Per-side watchdog bookkeeping (input side and output side reconcile
@@ -166,6 +225,52 @@ private:
     void rebuildConnections();
     void restoreChain();
     void saveChain();
+
+    // THE single chain serialiser - saveChain() and the profile exporter share it,
+    // so a profile's <SLOT> is byte-identical to the one written into the settings.
+    std::unique_ptr<juce::XmlElement> createChainXml() const;
+
+    // THE single slot builder - restoreChain() and the profile importer share it.
+    // Adds the node to the graph on success; never touches `chain`, the graph
+    // connections or the properties file.
+    std::pair<Slot, SlotOutcome> makeSlotFromXml (const juce::XmlElement& slotXml,
+                                                  juce::AudioProcessorGraph::UpdateKind);
+
+    // A locally-scanned plugin carrying the same portable identity as `saved`
+    // (format + uniqueId, falling back to deprecatedUid) but possibly a different
+    // path. Never matches on paths or identifier strings - see the .cpp.
+    std::optional<juce::PluginDescription> findLocalMatch (const juce::PluginDescription& saved) const;
+
+    // Resolution order: NvAfx sentinel -> the saved description verbatim ->
+    // findLocalMatch(). Fills `resolved` + `outcome`; null when nothing resolved.
+    std::unique_ptr<juce::AudioPluginInstance> resolveInstance (const juce::PluginDescription& saved,
+                                                                juce::PluginDescription& resolved,
+                                                                SlotOutcome& outcome);
+
+    // Restores a saved state blob onto a live instance. False (with `why` filled)
+    // only when a blob was present but rejected - an absent blob is not a failure.
+    // `verifyIdentity` additionally checks that the blob really belongs to this
+    // plugin; it is set only when the plugin was relinked from a different path,
+    // i.e. exactly when the blob might have come from something else.
+    bool applySlotState (juce::AudioPluginInstance& instance,
+                         const juce::PluginDescription& resolved,
+                         const juce::String& base64, bool verifyIdentity, juce::String& why);
+
+    juce::String describeMissingPlugin (const juce::PluginDescription& saved,
+                                        const juce::String& formatManagerError) const;
+    static juce::String describeOutcome (const SlotOutcome&);
+
+    // Profile plumbing.
+    michost::profile::Payload currentProfilePayload() const;
+    void teardownChain();          // closes editors, removes every live node (async), clears `chain`
+    void mergeSearchPaths (const juce::StringArray& vst3, const juce::StringArray& vst, ProfileSummary&);
+    void applyProfilePrefs (bool monitorEnabled, float monitorGain);
+    void noteResolvedPlugin (int chainIndex, const SlotOutcome&);   // teaches the Add menu
+    bool rebuildSlotInPlace (int index, SlotOutcome& outcome);      // no rebuild/save tail
+    void pruneChainBackups (int keepNewest);
+    void installBundledBinaries (const michost::profile::LoadResult&, ProfileSummary&);
+    juce::File importStagingDirectory() const;
+
     double preferredSampleRate() const;
     int preferredBlockSize() const;
 
