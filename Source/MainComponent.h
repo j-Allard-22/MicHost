@@ -32,6 +32,7 @@ private:
     void closeEditorsForNode (juce::AudioProcessorGraph::NodeID nodeID);
     void showPluginManager();
     void updateButtons();
+    void layoutDeviceColumn();
 
     void showExportMenu();
     void confirmBundleExport();
@@ -45,6 +46,24 @@ private:
 
     class PluginWindow;
 
+    // The three device sections, stacked inside deviceViewport. A JUCE
+    // AudioDeviceSelectorComponent sets its own height from the rows it is
+    // showing - whatever height it is given - and changes it whenever the device
+    // does (a stereo mic adds a channel list, an unset monitor has two rows
+    // instead of four). So the sections cannot be given fixed slots: they are
+    // stacked at the height each selector reports, and stacked again every time
+    // one of them resizes itself.
+    struct DeviceColumn : juce::Component
+    {
+        std::function<void()> onChildResized;
+
+        void childBoundsChanged (juce::Component*) override
+        {
+            if (onChildResized != nullptr)
+                onChildResized();
+        }
+    };
+
     AudioEngine& engine;
 
     juce::ListBox chainList { "chain", this };
@@ -54,6 +73,9 @@ private:
                      bypassButton { "Disable" },
                      exportButton { "Export Profile..." }, importButton { "Import Profile..." };
     juce::AudioDeviceSelectorComponent inputSelector, outputSelector, monitorSelector;
+    DeviceColumn deviceColumn;          // parent of the selectors and their headings
+    juce::Viewport deviceViewport;      // scrolls the column when the window is too short for it
+    bool layingOutDeviceColumn = false;
     juce::ToggleButton autostartToggle { "Start with Windows (minimised to tray)" };
     juce::ToggleButton monitoringToggle { "Enable monitoring" };
     juce::Slider monitorVolumeSlider;

@@ -226,7 +226,14 @@ bool RateMatchedStage::pull (float* dst0, float* dst1, int numSamples)
     secondsAveraged += blockSeconds;
     driftAverage += (observedDrift - driftAverage)
                       * juce::jmax (blockSeconds / secondsAveraged, blockSeconds / driftAveragingSeconds);
-    driftAtomic.store (driftAverage * 1.0e6, std::memory_order_relaxed);
+
+    // Published only once locked. While acquiring, the loop is moving the fill
+    // on purpose and the smoothed fill trails the real one by a second or two,
+    // so the two terms above have not cancelled yet: a few seconds after a start
+    // this read hundreds of ppm of nothing. It keeps the last locked value
+    // through a re-acquire, and reads 0 until the first lock.
+    if (stream == Stream::locked)
+        driftAtomic.store (driftAverage * 1.0e6, std::memory_order_relaxed);
 
     return true;
 }

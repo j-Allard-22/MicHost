@@ -35,6 +35,10 @@ public:
         setUsingNativeTitleBar (true);
         setContentOwned (new MainComponent (engine), true);
         setResizable (true, true);
+
+        // Below this the chain list, its buttons and the status lines start to
+        // collide; MainComponent's fixed strips are sized in pixels.
+        setResizeLimits (760, 560, 16384, 16384);
         centreWithSize (getWidth(), getHeight());
 
         // With --minimized the window must never become visible, or it

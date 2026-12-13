@@ -78,17 +78,24 @@ MainComponent::MainComponent (AudioEngine& engineToUse)
         label->setFont (juce::Font (juce::FontOptions (15.0f)));
 
     addAndMakeVisible (chainHeading);
-    addAndMakeVisible (inputHeading);
-    addAndMakeVisible (outputHeading);
     addAndMakeVisible (chainList);
-    addAndMakeVisible (inputSelector);
-    addAndMakeVisible (outputSelector);
     addAndMakeVisible (autostartToggle);
     addAndMakeVisible (statusLabel);
     addAndMakeVisible (warningLabel);
-    addAndMakeVisible (monitorHeading);
-    addAndMakeVisible (monitorSelector);
     addAndMakeVisible (monitoringToggle);
+
+    // Headings first, so a selector's blank margin sits over its heading rather
+    // than the heading's box over the selector's first row.
+    for (auto* heading : { &inputHeading, &outputHeading, &monitorHeading })
+        deviceColumn.addAndMakeVisible (*heading);
+
+    for (auto* selector : { &inputSelector, &outputSelector, &monitorSelector })
+        deviceColumn.addAndMakeVisible (*selector);
+
+    deviceColumn.onChildResized = [this] { layoutDeviceColumn(); };
+    deviceViewport.setViewedComponent (&deviceColumn, false);
+    deviceViewport.setScrollBarsShown (true, false);
+    addAndMakeVisible (deviceViewport);
     addAndMakeVisible (monitorVolumeSlider);
     addAndMakeVisible (monitorHint);
 
@@ -264,22 +271,52 @@ void MainComponent::resized()
     chainList.setBounds (left.reduced (2, 4));
 
     // Monitor controls sit in a fixed strip at the bottom of the right column;
-    // the three device selectors split the remaining height evenly.
+    // the three device sections take the rest, and scroll if it is not enough.
     auto monitorControls = area.removeFromBottom (86);
     monitoringToggle.setBounds (monitorControls.removeFromTop (28).reduced (2));
     monitorVolumeSlider.setBounds (monitorControls.removeFromTop (30).reduced (2));
     monitorHint.setBounds (monitorControls.reduced (2));
 
-    auto third = area.getHeight() / 3;
+    deviceViewport.setBounds (area);
+    layoutDeviceColumn();
+}
 
-    inputHeading.setBounds (area.removeFromTop (24));
-    inputSelector.setBounds (area.removeFromTop (third - 24).reduced (2, 4));
+void MainComponent::layoutDeviceColumn()
+{
+    // Giving a selector its bounds makes it lay itself out and set its own
+    // height, which comes straight back here through DeviceColumn.
+    if (layingOutDeviceColumn)
+        return;
 
-    outputHeading.setBounds (area.removeFromTop (24));
-    outputSelector.setBounds (area.removeFromTop (third - 24).reduced (2, 4));
+    const juce::ScopedValueSetter<bool> scope (layingOutDeviceColumn, true);
 
-    monitorHeading.setBounds (area.removeFromTop (24));
-    monitorSelector.setBounds (area.reduced (2, 4));
+    // The scrollbar's width is always left free, so that its appearing cannot
+    // change the layout that made it appear.
+    const int width = juce::jmax (0, deviceViewport.getWidth() - deviceViewport.getScrollBarThickness());
+    int y = 0;
+
+    const auto place = [&] (juce::Label& heading, juce::AudioDeviceSelectorComponent& selector)
+    {
+        heading.setBounds (0, y, width, 24);
+
+        // The selector draws its first row 15 px down and leaves a row and
+        // three quarter-rows blank under its last (see its resized()). Stacked
+        // as they come that is 70 px of nothing per section, which does not fit
+        // the window, so each is tucked up under its heading and the next
+        // heading is moved up into its tail.
+        const int rowHeight  = selector.getItemHeight();
+        const int blankAbove = 15;
+        const int blankBelow = rowHeight + 3 * (rowHeight / 4);
+
+        selector.setBounds (2, heading.getBottom() + 4 - blankAbove, width - 4, selector.getHeight());
+        y = selector.getBottom() - blankBelow + 10;    // getBottom() is the height it has just chosen
+    };
+
+    place (inputHeading, inputSelector);
+    place (outputHeading, outputSelector);
+    place (monitorHeading, monitorSelector);
+
+    deviceColumn.setSize (width, y);
 }
 
 //==============================================================================
