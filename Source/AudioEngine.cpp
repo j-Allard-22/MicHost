@@ -222,14 +222,37 @@ void AudioEngine::timerCallback()
     if (timerTicks % 300 == 0)
         saveState();
 
-    // One telemetry line per minute: steady-state corr IS the measured clock
-    // drift of this hardware pair - the soak-test deliverable.
+    // One telemetry line per minute - the soak-test deliverable.
+    //   corr      what the rate controller is doing at this instant: near zero,
+    //             with a brief pulse of a few hundred ppm each time the two
+    //             callback grids slide a block past each other.
+    //   drift     its long-run mean = the measured clock drift of this pair.
+    //   underruns the ring ran dry: an audible gap on the cable.
+    //   render    the slowest render callback of the minute. Past one cable
+    //             period (10 ms) it is a late feed, and "XRuns (output)" counts it.
+    //   nvafx     the slowest single NVIDIA denoiser frame of the minute, on its
+    //             own thread: it no longer counts towards render. It has about
+    //             14 ms before the frame is given up on.
+    //   late      denoiser frames of the minute that were given up on and went
+    //             out undenoised (10 ms each) - the GPU was busy elsewhere (a
+    //             game), not this app or its plugins.
     if (timerTicks % 60 == 0 && bridge.isRunning())
+    {
+        const auto renderMs   = bridge.takeWorstRenderMs();
+        const auto nvafxMs    = NvAfxDenoiserProcessor::takeWorstRunMs();
+        const auto lateFrames = NvAfxDenoiserProcessor::takeLateFrames();
+
         michost::log ("Bridge: fill=" + juce::String (bridge.getRingFill())
                       + "/" + juce::String (bridge.getRingTarget())
                       + " corr=" + juce::String (bridge.getCorrectionPpm(), 1) + "ppm"
+                      + " drift=" + juce::String (bridge.getDriftPpm(), 1) + "ppm"
                       + " underruns=" + juce::String (bridge.getUnderruns())
-                      + " overruns=" + juce::String (bridge.getOverruns()));
+                      + " overruns=" + juce::String (bridge.getOverruns())
+                      + " render=" + juce::String (renderMs, 1) + "ms"
+                      + (nvafxMs > 0.0 || lateFrames > 0
+                             ? " nvafx=" + juce::String (nvafxMs, 1) + "ms late=" + juce::String (lateFrames)
+                             : juce::String()));
+    }
 
     runDeviceWatchdog();
     reconcileMonitoring();
@@ -415,7 +438,7 @@ void AudioEngine::updateHealth()
         {
             health = Health::ok;
             text = inSetup.inputDeviceName + " -> " + outSetup.outputDeviceName
-                 + ", 48 kHz, drift " + juce::String (bridge.getCorrectionPpm(), 0) + " ppm"
+                 + ", 48 kHz, drift " + juce::String (bridge.getDriftPpm(), 0) + " ppm"
                  + ", xruns " + juce::String (cumulativeXRuns);
         }
     }

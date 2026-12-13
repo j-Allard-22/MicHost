@@ -19,13 +19,23 @@
 // kIdentifier and constructs this directly instead of via the format manager.
 //
 // Audio model (see NvAfxAbi.h): the 48 kHz models process fixed 480-sample
-// (10 ms) MONO frames. The host block size varies, so processBlock buffers
-// through an input/output FIFO pair and reports a constant 480-sample latency.
-// The mic is mono (fanned to both channels by RateMatchedBridge), so we denoise
-// channel 0 with one effect handle and copy the result to every channel.
+// (10 ms) MONO frames. The mic is mono (fanned to both channels by
+// RateMatchedBridge), so we denoise channel 0 with one effect handle and copy
+// the result to every channel.
+//
+// NvAFX_Run is a blocking call into a GPU that is shared with whatever else is
+// drawing, and it does not have a worst case: measured in the running chain it
+// took 8-11 ms at least once a minute on an idle desktop, against the 10 ms the
+// render callback has for the whole chain. So the audio thread never calls it.
+// processBlock cuts the input into frames and hands each to the worker thread;
+// one frame period later it collects the result, and if the GPU has not
+// answered by then that frame goes out undenoised instead - 10 ms of the room
+// leaking through, where the old in-callback Run made the whole chain late.
+// The collection is timed so that at the usual 480-sample block this costs no
+// latency over running in the callback: 480 samples, as before.
 //
 // Real-time contract (RateMatchedBridge): processBlock allocates nothing and
-// takes no locks; all NvAFX setup happens in prepareToPlay / on a worker thread.
+// takes no locks; all NvAFX calls happen on the worker thread.
 class NvAfxDenoiserProcessor : public juce::AudioPluginInstance,
                                private juce::AudioProcessorParameter::Listener,
                                private juce::Thread
@@ -43,6 +53,20 @@ public:
     enum class Status { unavailable, wrongSampleRate, loading, ready, failed, bypassed };
     Status getStatus() const noexcept { return status.load (std::memory_order_relaxed); }
     juce::String getStatusText() const;
+
+    // Longest single NvAFX_Run (one 10 ms frame on the GPU) since the last call,
+    // in ms, across every instance; 0 if none ran.
+    static double takeWorstRunMs() noexcept;
+
+    // Frames since the last call that should have been denoised but went out
+    // dry because the GPU had not returned them in time, across every instance.
+    // Read it against takeWorstRunMs(): a few after a long Run is a GPU stall
+    // being absorbed; a steady count means the GPU cannot keep up at all.
+    static int takeLateFrames() noexcept;
+
+    // Self-test hook: the worker sleeps this long before its next frame, once,
+    // which is what a stalled GPU looks like from the audio thread.
+    static void stallNextFrameForTesting (int milliseconds) noexcept;
 
     // For the custom editor (NvAfxEditor). Valid for the processor's lifetime.
     juce::AudioParameterBool&   getEnabledParam()   noexcept { return *enabledParam; }
@@ -82,27 +106,64 @@ private:
     void parameterValueChanged (int parameterIndex, float newValue) override;
     void parameterGestureChanged (int, bool) override {}
 
-    // Worker thread: does the slow NvAFX_CreateEffect / NvAFX_Load (first load
-    // builds a TensorRT engine, ~15-30 s) and any later reinit, off the audio
-    // and message threads.
+    // Worker thread: every NvAFX call is made here. It does the slow
+    // NvAFX_CreateEffect / NvAFX_Load (first load builds a TensorRT engine,
+    // ~15-30 s) and any later reinit at normal priority, and between those it
+    // runs the frames the audio thread hands it, at time-critical priority.
+    // One thread for both means Run and DestroyEffect can never overlap.
     void run() override;
 
+    void stopWorker();
     void requestReinit();
     void buildEffect();      // worker-thread only
     void destroyEffect();    // worker-thread / dtor only
+    void serviceFrames();    // worker-thread only
 
     const char* selectorForEffectIndex (int index) const;
 
     //==============================================================================
-    // Fixed-block FIFO plumbing (mono). Sized in prepareToPlay.
-    void primeLatency();
+    // A single-producer single-consumer queue of whole frames, each tagged with
+    // its sequence number. A slot belongs to the producer until finishedWrite
+    // and to the consumer until finishedRead, so NvAFX_Run can read and write
+    // the slots in place.
+    struct FrameQueue
+    {
+        void resize (int numFrames);
+        int writeSlot() const noexcept;   // -1 when full
+        int readSlot() const noexcept;    // -1 when empty
+
+        juce::AbstractFifo fifo { 1 };
+        juce::AudioBuffer<float> frames;  // one channel per slot
+        juce::HeapBlock<juce::int64> sequences;
+    };
+
+    static int latencyForBlockSize (int blockSize) noexcept;
+    int awaitResult (juce::int64 sequence, juce::int64 deadlineTicks) noexcept;
+
     static void pushMono (juce::AbstractFifo&, juce::AudioBuffer<float>&, const float* src, int n);
     static void popMono  (juce::AbstractFifo&, const juce::AudioBuffer<float>&, float* dst, int n);
 
-    juce::AbstractFifo inputFifo { 1 }, outputFifo { 1 };
-    juce::AudioBuffer<float> inputRing, outputRing;
-    juce::AudioBuffer<float> frameIn { 1, nvafxExpectedFrameSamples };
-    juce::AudioBuffer<float> frameOut { 1, nvafxExpectedFrameSamples };
+    // What became of a frame when it was cut, read back when it is collected.
+    enum class FrameFate : char { dry, submitted, refused };
+
+    // Audio-thread state. Frame f is cut from input samples [480 f, 480 f + 480)
+    // and kept here undenoised until it has been collected: that copy is what
+    // goes out when denoising is off, unavailable or late.
+    bool pipelineActive = false;
+    juce::AudioBuffer<float> dryFrames;       // one channel per frame, a ring
+    juce::HeapBlock<FrameFate> frameFates;    // parallel to dryFrames
+    int partialFrame = 0;                     // samples of the frame being cut
+    juce::int64 framesCut = 0, framesCollected = 0;
+    bool previousFrameOnTime = true;
+    juce::int64 waitBudgetTicks = 0;
+
+    juce::AbstractFifo outputFifo { 1 };      // collected samples awaiting output
+    juce::AudioBuffer<float> outputRing;
+
+    // Audio thread -> worker -> audio thread.
+    FrameQueue toWorker, fromWorker;
+    std::atomic<juce::int64> collectedSequence { 0 };  // frames below this are past saving
+    void* wakeEvent = nullptr;                // Win32 auto-reset event: SetEvent takes no lock
 
     double preparedSampleRate = 0.0;
 
@@ -115,11 +176,11 @@ private:
     // Cross-thread state.
     std::atomic<Status> status { Status::unavailable };
 
-    // Effect handle + the config it was built with. Written by the worker,
-    // read by the audio thread; publication is via handleReady.
-    NvAFX_Handle handle = nullptr;         // worker owns lifetime
-    std::atomic<bool> handleReady { false };  // true => audio thread may call Run
-    std::atomic<bool> processingGuard { false }; // audio thread inside the Run region
+    // Effect handle: created, run and destroyed on the worker only. The audio
+    // thread never sees it - handleReady just tells it whether a frame is worth
+    // handing over.
+    NvAFX_Handle handle = nullptr;
+    std::atomic<bool> handleReady { false };
     std::atomic<bool> reinitRequested { false };
     std::atomic<int>  desiredEffectIndex { 0 };
     std::atomic<float> desiredIntensity { 1.0f };

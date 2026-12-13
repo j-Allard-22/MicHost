@@ -84,10 +84,15 @@ void RateMatchedStage::resetStreamState()
         i.reset();
 
     stream = Stream::priming;
+    lowWater = targetFill;
     fillLpf = targetFill;
     integrator = 0.0;
     lastCorrection = 0.0;
-    blocksInAcquisition = 0.0;
+    secondsInAcquisition = 0.0;
+    secondsAveraged = 0.0;
+    driftReferenceFill = targetFill;
+    driftAverage = 0.0;
+    driftAtomic.store (0.0, std::memory_order_relaxed);
 }
 
 bool RateMatchedStage::pull (float* dst0, float* dst1, int numSamples)
@@ -112,36 +117,59 @@ bool RateMatchedStage::pull (float* dst0, float* dst1, int numSamples)
             return false; // stay silent until the cushion exists
 
         stream = Stream::acquiring;
-        blocksInAcquisition = 0.0;
+        secondsInAcquisition = 0.0;
+        lowWater = fill;
         fillLpf = fill;
+        driftReferenceFill = fill;   // frames skipped by a gap are not drift
     }
 
-    // --- Controller: fill error (1 s low-pass) -> PI -> ratio correction ---
+    // --- Controller: low-water mark of the fill -> smoothing -> PI -> ratio ---
+    //
+    // The regulated quantity is the low-water mark of the fill as seen at pull
+    // time, not its mean. Both endpoints run in blocks, so when the producer's
+    // push lands close to the consumer's pull, timing jitter decides pull by
+    // pull whether that block has arrived yet and the fill flips between two
+    // levels a whole block apart. Holding the MEAN at target would park the
+    // lower level one block under it - a single late block short of empty.
+    // Holding the lower level at target keeps the full cushion at every phase,
+    // at the price of up to one block of extra latency while that lasts.
     const auto blockSeconds = numSamples / outRate;
-    const auto lpfAlpha = juce::jlimit (0.0, 1.0, blockSeconds / 1.0);
-    fillLpf += lpfAlpha * (fill - fillLpf);
+
+    if (fill < lowWater)
+        lowWater = fill;
+    else
+        lowWater += juce::jmin (1.0, blockSeconds / lowWaterReleaseSeconds) * (fill - lowWater);
+
+    fillLpf += juce::jmin (1.0, blockSeconds / fillSmoothingSeconds) * (lowWater - fillLpf);
 
     const auto error = (fillLpf - targetFill) / (double) targetFill;
 
+    // Gains from the design constants in the header. Acquisition is the same
+    // loop run faster: it sheds the surplus left by priming and lets the
+    // integrator find a large drift in seconds instead of minutes.
     const auto acquiring = stream == Stream::acquiring;
-    const auto kp = acquiring ? 5.0e-3 : 1.0e-3;
-    const auto ki = acquiring ? 5.0e-5 : 1.0e-5;
+    const auto plantGain = inRate / (double) targetFill;
+    const auto settle    = acquiring ? settleSecondsAcquiring : settleSecondsLocked;
+    const auto damping   = acquiring ? dampingRatioAcquiring  : dampingRatioLocked;
+    const auto kp = 1.0 / (plantGain * settle);
+    const auto kiPerSecond = 1.0 / (4.0 * damping * damping * plantGain * settle * settle);
 
-    integrator = juce::jlimit (-1.0e-3, 1.0e-3, integrator + ki * error);
+    integrator = juce::jlimit (-1.0e-3, 1.0e-3,
+                               integrator + kiPerSecond * blockSeconds
+                                              * juce::jlimit (-integratorErrorLimit, integratorErrorLimit, error));
 
     auto correction = juce::jlimit (-5.0e-3, 5.0e-3, kp * error + integrator);
 
     // Slew limit so the controller can never produce audible pitch wobble.
-    constexpr auto maxSlewPerBlock = 25.0e-6;
-    correction = lastCorrection + juce::jlimit (-maxSlewPerBlock, maxSlewPerBlock,
-                                                correction - lastCorrection);
+    const auto maxSlew = maxSlewPerSecond * blockSeconds;
+    correction = lastCorrection + juce::jlimit (-maxSlew, maxSlew, correction - lastCorrection);
     lastCorrection = correction;
 
     if (acquiring)
     {
-        blocksInAcquisition += blockSeconds;
+        secondsInAcquisition += blockSeconds;
 
-        if (blocksInAcquisition > 10.0)
+        if (secondsInAcquisition > acquisitionSeconds)
             stream = Stream::locked;
     }
 
@@ -182,6 +210,23 @@ bool RateMatchedStage::pull (float* dst0, float* dst1, int numSamples)
     jassertquiet (consumed == consumedR);
 
     fifo.finishedRead (juce::jmin (consumed, size1 + size2));
+
+    // Clock drift. The ring obeys d(fill)/dt = inRate * (drift - correction), so
+    // drift = correction + d(fill)/dt / inRate: the correction alone would count
+    // every frame of surplus being bled off (after priming, after a stall) as
+    // drift. Averaged as a plain running mean at first, so it converges as fast
+    // as the data allows, then over 30 minutes so it can follow the slow thermal
+    // wander of real oscillators. It still moves in steps of one block per
+    // elapsed time - the fill only reveals drift a block at a time - so give it
+    // tens of minutes before reading it to the ppm.
+    const auto appliedCorrection = ratio / (inRate / outRate) - 1.0;
+    const auto observedDrift = appliedCorrection + (fillLpf - driftReferenceFill) / (inRate * blockSeconds);
+    driftReferenceFill = fillLpf;
+
+    secondsAveraged += blockSeconds;
+    driftAverage += (observedDrift - driftAverage)
+                      * juce::jmax (blockSeconds / secondsAveraged, blockSeconds / driftAveragingSeconds);
+    driftAtomic.store (driftAverage * 1.0e6, std::memory_order_relaxed);
 
     return true;
 }

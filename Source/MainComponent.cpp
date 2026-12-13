@@ -370,7 +370,7 @@ void MainComponent::timerCallback()
 
         if (bridge.isRunning())
             status << "   |   fill " << bridge.getRingFill() << "/" << bridge.getRingTarget()
-                   << ", drift " << juce::String (bridge.getCorrectionPpm(), 1) << " ppm"
+                   << ", drift " << juce::String (bridge.getDriftPpm(), 1) << " ppm"
                    << ", under/over " << bridge.getUnderruns() << "/" << bridge.getOverruns();
     }
 

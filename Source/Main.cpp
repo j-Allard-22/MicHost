@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Jonathan Allard
 
 #include <JuceHeader.h>
+#include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <vector>
 
 #if JUCE_WINDOWS
  #ifndef NOMINMAX
@@ -16,6 +19,7 @@
 #include "MainComponent.h"
 #include "PluginScanning.h"
 #include "NvAfxLoader.h"
+#include "NvAfxDenoiserProcessor.h"
 
 //==============================================================================
 class MainWindow : public juce::DocumentWindow
@@ -319,8 +323,10 @@ private:
     // build), runs one silent 480-sample frame on the GPU, and reports the
     // queried frame size / channel count - an end-to-end check that the SDK,
     // driver and models are wired correctly, without launching the full app
-    // (so it needs no audio devices and sidesteps the tray/window). Writes to
-    // stdout and MicHost-nvafx-selftest.txt, then exits (0 = PASS, 1 = FAIL).
+    // (so it needs no audio devices and sidesteps the tray/window). It then
+    // drives the graph node itself the way the render callback does (see
+    // nvAfxNodeSelfTest). Writes to stdout and MicHost-nvafx-selftest.txt, then
+    // exits (0 = PASS, 1 = FAIL).
     void nvAfxSelfTestAndQuit()
     {
 #if JUCE_WINDOWS
@@ -364,6 +370,10 @@ private:
 
             NvAFX_Handle handle = nullptr;
 
+            // What the timing run below fed the effect and got back, frame by
+            // frame: the reference the node's output is compared against.
+            std::vector<float> referenceIn, referenceOut;
+
             if (model.isNotEmpty()
                 && loader.CreateEffect (selector, &handle) == NVAFX_STATUS_SUCCESS
                 && handle != nullptr)
@@ -405,6 +415,61 @@ private:
 
                     pass = (frame == (unsigned) nvafxExpectedFrameSamples)
                         && runStatus == NVAFX_STATUS_SUCCESS;
+
+                    // How long a frame takes at the pace the audio callback asks
+                    // for them: one every 10 ms, 5 s worth. The node gives a
+                    // frame one 10 ms period (and up to 4 ms of grace) before it
+                    // goes out undenoised, and the GPU is shared - so run this
+                    // again with a game on screen to see what the denoiser costs
+                    // then. Informational: it does not change PASS/FAIL.
+                    if (pass)
+                    {
+                        constexpr int numFrames = 500;
+                        constexpr double budgetMs = 10.0;
+
+                        std::vector<double> runMs;
+                        runMs.reserve ((size_t) numFrames);
+
+                        // Quiet noise, not silence: a silent frame returns almost
+                        // at once and would flatter the numbers.
+                        juce::Random random (0x4D696348);
+
+                        const auto begin = juce::Time::getMillisecondCounterHiRes();
+
+                        for (int i = 0; i < numFrames; ++i)
+                        {
+                            for (auto& sample : in)
+                                sample = (random.nextFloat() - 0.5f) * 0.02f;
+
+                            const auto due = begin + i * budgetMs;
+
+                            if (const auto early = due - juce::Time::getMillisecondCounterHiRes(); early > 1.5)
+                                juce::Thread::sleep ((int) (early - 1.0));
+
+                            while (juce::Time::getMillisecondCounterHiRes() < due) {}
+
+                            const auto t = juce::Time::getMillisecondCounterHiRes();
+                            loader.Run (handle, inPtr, outPtr, frame, channels == 0 ? 1u : channels);
+                            runMs.push_back (juce::Time::getMillisecondCounterHiRes() - t);
+
+                            referenceIn.insert  (referenceIn.end(),  in.begin(),  in.end());
+                            referenceOut.insert (referenceOut.end(), out.begin(), out.end());
+                        }
+
+                        std::sort (runMs.begin(), runMs.end());
+
+                        // sorted, so everything past the first frame over budget is over too
+                        const auto overBudget = (int) (runMs.end() - std::upper_bound (runMs.begin(), runMs.end(), budgetMs));
+
+                        report << "Run timing    : median " << juce::String (runMs[runMs.size() / 2], 2)
+                               << " ms, 90th pct " << juce::String (runMs[runMs.size() * 90 / 100], 2)
+                               << " ms, 99th pct " << juce::String (runMs[runMs.size() * 99 / 100], 2)
+                               << " ms, worst " << juce::String (runMs.back(), 2)
+                               << " ms  (" << numFrames << " frames at real-time pace)" << juce::newLine
+                               << "                " << overBudget << " of " << numFrames
+                               << " frames took longer than the " << juce::String (budgetMs, 0)
+                               << " ms a frame has before it is late" << juce::newLine;
+                    }
                 }
 
                 loader.DestroyEffect (handle);
@@ -413,6 +478,9 @@ private:
             {
                 report << "CreateEffect  : FAILED" << juce::newLine;
             }
+
+            if (pass)
+                pass = nvAfxNodeSelfTest (report, referenceIn, referenceOut);
 
             // The other exposed effects: confirm their 48 kHz models exist
             // (no full load, to keep the self-test quick).
@@ -433,6 +501,259 @@ private:
 
         setApplicationReturnValue (pass ? 0 : 1);
         quit();
+    }
+
+    // The second half of the self-test: the graph node, driven block by block
+    // the way the render callback drives it.
+    //   dry path  with the denoiser switched off the node must be a pure delay
+    //             of exactly the latency it reports, at any block size. This is
+    //             what every late frame falls back to.
+    //   denoise   at the real 480-sample block and real-time pace, the node's
+    //             output must be the frames a direct NvAFX_Run produced from the
+    //             same input, in order, one block later.
+    //   stalls    a GPU that goes away for 12 ms should cost nothing; one that
+    //             goes away for 60 ms must cost only undenoised frames, and
+    //             denoising must resume. No block may wait on it for long.
+    // Block times are reported, not judged: this thread is not an audio thread.
+    bool nvAfxNodeSelfTest (juce::String& report, const std::vector<float>& referenceIn,
+                            const std::vector<float>& referenceOut)
+    {
+        using Node = NvAfxDenoiserProcessor;
+        constexpr int frame = nvafxExpectedFrameSamples;
+
+        Node node;
+        juce::MidiBuffer midi;
+        juce::Random random (0x6E6F6465);
+
+        const auto prepare = [&node] (int blockSize)
+        {
+            node.setPlayConfigDetails (2, 2, 48000.0, blockSize);
+            node.prepareToPlay (48000.0, blockSize);
+
+            // Let the worker finish building before anything prepares the node
+            // again: that stops the worker, and it must not be stopped inside
+            // NvAFX_Load.
+            for (int i = 0; i < 3000 && node.getStatus() == Node::Status::loading; ++i)
+                juce::Thread::sleep (20);
+        };
+
+        report << juce::newLine << "Through the graph node:" << juce::newLine;
+
+        //----------------------------------------------------------------------
+        bool dryPathExact = true;
+        juce::String dryPathSizes;
+
+        node.getEnabledParam() = false;
+
+        const auto checkDryPath = [&] (int blockSize, bool mixedSizes)
+        {
+            prepare (blockSize);
+
+            const auto latency = (size_t) node.getLatencySamples();
+            juce::AudioBuffer<float> block (2, blockSize);
+            std::vector<float> fed, got;
+            bool exact = true;
+
+            for (int i = 0; i < 400; ++i)
+            {
+                const int n = mixedSizes ? 1 + random.nextInt (blockSize) : blockSize;
+                juce::AudioBuffer<float> view (block.getArrayOfWritePointers(), 2, n);
+
+                for (int s = 0; s < n; ++s)
+                {
+                    view.setSample (0, s, random.nextFloat() - 0.5f);
+                    view.setSample (1, s, 1.0f);    // must come back as a copy of channel 0
+                }
+
+                fed.insert (fed.end(), view.getReadPointer (0), view.getReadPointer (0) + n);
+                node.processBlock (view, midi);
+                got.insert (got.end(), view.getReadPointer (0), view.getReadPointer (0) + n);
+
+                exact = exact && std::equal (view.getReadPointer (0), view.getReadPointer (0) + n,
+                                             view.getReadPointer (1));
+            }
+
+            for (size_t i = 0; i < got.size() && exact; ++i)
+                exact = got[i] == (i < latency ? 0.0f : fed[i - latency]);
+
+            dryPathSizes << (dryPathSizes.isEmpty() ? "" : ", ")
+                         << (mixedSizes ? "mixed up to " : "") << blockSize
+                         << " (" << (int) latency << (exact ? ")" : " WRONG)");
+            dryPathExact = dryPathExact && exact;
+        };
+
+        for (const int blockSize : { 480, 128, 441, 960 })
+            checkDryPath (blockSize, false);
+
+        checkDryPath (480, true);
+
+        report << "Dry path      : " << (dryPathExact ? "exact delay" : "FAILED")
+               << " at block " << dryPathSizes << "  [block size (delay in samples)]" << juce::newLine;
+
+        //----------------------------------------------------------------------
+        node.getEnabledParam() = true;
+        prepare (frame);
+
+        if (node.getStatus() != Node::Status::ready)
+        {
+            report << "Denoise       : FAILED - " << node.getStatusText() << juce::newLine;
+            return false;
+        }
+
+        Node::takeLateFrames();     // start both counts from here
+        Node::takeWorstRunMs();
+
+        juce::AudioBuffer<float> block (2, frame);
+        std::vector<float> fed, got, noise ((size_t) frame);
+        int blocksRun = 0;
+        const auto begin = juce::Time::getMillisecondCounterHiRes();
+
+        // One block at the pace the device asks for them. Returns how long
+        // processBlock took, in ms. nullptr feeds silence.
+        const auto runBlock = [&] (const float* source)
+        {
+            const auto due = begin + blocksRun++ * 10.0;
+
+            if (const auto early = due - juce::Time::getMillisecondCounterHiRes(); early > 1.5)
+                juce::Thread::sleep ((int) (early - 1.0));
+
+            while (juce::Time::getMillisecondCounterHiRes() < due) {}
+
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                if (source != nullptr)
+                    block.copyFrom (ch, 0, source, frame);
+                else
+                    block.clear (ch, 0, frame);
+            }
+
+            fed.insert (fed.end(), block.getReadPointer (0), block.getReadPointer (0) + frame);
+
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            node.processBlock (block, midi);
+            const auto took = juce::Time::getMillisecondCounterHiRes() - start;
+
+            got.insert (got.end(), block.getReadPointer (0), block.getReadPointer (0) + frame);
+            return took;
+        };
+
+        const auto runNoiseBlock = [&]
+        {
+            for (auto& sample : noise)
+                sample = (random.nextFloat() - 0.5f) * 0.02f;
+
+            return runBlock (noise.data());
+        };
+
+        // The frame fed in block b comes out in block b + 1, undenoised if it
+        // is bit-for-bit what went in.
+        const auto wentOutDry = [&] (size_t fedBlock)
+        {
+            const auto* in = fed.data() + fedBlock * (size_t) frame;
+            return std::equal (in, in + frame, got.data() + (fedBlock + 1) * (size_t) frame);
+        };
+
+        const int numReference = (int) referenceOut.size() / frame;
+        double slowestBlock = 0.0;
+
+        runBlock (nullptr);     // the silent frame the reference run began with
+
+        for (int i = 0; i < numReference; ++i)
+            slowestBlock = juce::jmax (slowestBlock, runBlock (referenceIn.data() + (size_t) (i * frame)));
+
+        runBlock (nullptr);     // brings the last reference frame out
+
+        // Compared up to the first late frame only: after one, the worker may
+        // have skipped frames, and the model's state is no longer the
+        // reference's.
+        int identical = 0;
+        float largestDifference = 0.0f;
+        bool comparable = true, denoiseOk = true;
+
+        for (int i = 0; i < numReference && comparable; ++i)
+        {
+            if (wentOutDry ((size_t) i + 1))
+            {
+                comparable = false;
+                break;
+            }
+
+            const auto* out       = got.data() + (size_t) ((i + 2) * frame);
+            const auto* reference = referenceOut.data() + (size_t) (i * frame);
+            float difference = 0.0f;
+
+            for (int s = 0; s < frame; ++s)
+                difference = juce::jmax (difference, std::abs (out[s] - reference[s]));
+
+            largestDifference = juce::jmax (largestDifference, difference);
+
+            if (difference > 1.0e-4f)
+                denoiseOk = false;
+            else
+                ++identical;
+        }
+
+        const auto lateInDenoise = Node::takeLateFrames();
+
+        report << "Denoise       : " << (denoiseOk ? "" : "FAILED - ")
+               << identical << " of " << numReference << " frames match a direct NvAFX_Run"
+               << " (largest difference " << juce::String (largestDifference, 7) << "), "
+               << lateInDenoise << " late; slowest block " << juce::String (slowestBlock, 2)
+               << " ms, slowest Run " << juce::String (Node::takeWorstRunMs(), 2) << " ms" << juce::newLine;
+
+        if (! comparable)
+            report << "                (compared up to the first late frame only)" << juce::newLine;
+
+        //----------------------------------------------------------------------
+        for (int i = 0; i < 20; ++i)
+            runNoiseBlock();
+
+        Node::takeLateFrames();
+
+        slowestBlock = 0.0;
+        Node::stallNextFrameForTesting (12);
+
+        for (int i = 0; i < 10; ++i)
+            slowestBlock = juce::jmax (slowestBlock, runNoiseBlock());
+
+        const auto lateInShortStall = Node::takeLateFrames();
+
+        report << "12 ms stall   : " << (lateInShortStall == 0 ? "absorbed, 0 late"
+                                                               : juce::String (lateInShortStall) + " late")
+               << "; slowest block " << juce::String (slowestBlock, 2) << " ms" << juce::newLine;
+
+        slowestBlock = 0.0;
+        const auto firstStalledBlock = (size_t) blocksRun;
+        Node::stallNextFrameForTesting (60);
+
+        for (int i = 0; i < 40; ++i)
+            slowestBlock = juce::jmax (slowestBlock, runNoiseBlock());
+
+        const auto lateInLongStall = Node::takeLateFrames();
+        const auto lastBlock = (size_t) blocksRun - 1;      // its frame has not come out yet
+        int dryFrames = 0;
+        bool resumed = true;
+
+        for (auto b = firstStalledBlock; b < lastBlock; ++b)
+        {
+            const auto dry = wentOutDry (b);
+            dryFrames += dry ? 1 : 0;
+
+            if (b + 10 >= lastBlock)
+                resumed = resumed && ! dry;
+        }
+
+        const auto allFinite = std::all_of (got.begin(), got.end(), [] (float v) { return std::isfinite (v); });
+        const auto stallOk   = dryFrames > 0 && resumed && allFinite;
+
+        report << "60 ms stall   : " << (stallOk ? "" : "FAILED - ")
+               << dryFrames << " frames went out undenoised (" << lateInLongStall << " counted late), denoising "
+               << (resumed ? "resumed" : "did NOT resume") << (allFinite ? "" : ", output not finite")
+               << "; slowest block " << juce::String (slowestBlock, 2) << " ms" << juce::newLine;
+
+        node.releaseResources();
+
+        return dryPathExact && denoiseOk && stallOk;
     }
 
     juce::ApplicationProperties appProperties;

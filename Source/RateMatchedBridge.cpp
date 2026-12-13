@@ -65,6 +65,22 @@ void RateMatchedBridge::outputSilence (float* const* outputChannelData, int numO
 
 void RateMatchedBridge::render (float* const* outputChannelData, int numOutputChannels, int numSamples)
 {
+    // Times the whole callback for takeWorstRenderMs(). Single writer (this
+    // thread); a reading that races the 1 Hz reset is lost, which is harmless.
+    struct WorstTimeRecorder
+    {
+        std::atomic<juce::int64>& worst;
+        const juce::int64 start = juce::Time::getHighResolutionTicks();
+
+        ~WorstTimeRecorder()
+        {
+            const auto elapsed = juce::Time::getHighResolutionTicks() - start;
+
+            if (elapsed > worst.load (std::memory_order_relaxed))
+                worst.store (elapsed, std::memory_order_relaxed);
+        }
+    } recorder { worstRenderTicks };
+
     outputSilence (outputChannelData, numOutputChannels, numSamples);
 
     if (numSamples <= 0 || numSamples > processBuffer.getNumSamples())

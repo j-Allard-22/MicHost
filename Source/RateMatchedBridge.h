@@ -32,9 +32,19 @@ public:
     int    getRingFill()      const noexcept { return inputStage.getRingFill(); }
     int    getRingTarget()    const noexcept { return inputStage.getRingTarget(); }
     double getCorrectionPpm() const noexcept { return inputStage.getCorrectionPpm(); }
+    double getDriftPpm()      const noexcept { return inputStage.getDriftPpm(); }
     int    getUnderruns()     const noexcept { return inputStage.getUnderruns(); }
     int    getOverruns()      const noexcept { return inputStage.getOverruns(); }
     bool   isRunning()        const noexcept { return inputStage.isRunning(); }
+
+    // Longest render callback (resample + whole plugin chain + copy) since the
+    // last call, in ms, then starts a new window. That callback has one cable
+    // period (10 ms in shared mode) to finish; every time it runs over, JUCE
+    // counts an output xrun and the cable is fed late. Soak-log telemetry.
+    double takeWorstRenderMs() noexcept
+    {
+        return juce::Time::highResolutionTicksToSeconds (worstRenderTicks.exchange (0, std::memory_order_relaxed)) * 1000.0;
+    }
 
     // Debug escape hatch (props key "bridgeFreezeRatio"): pins the mic->cable
     // ratio to the nominal rate quotient.
@@ -140,6 +150,7 @@ private:
     std::atomic<bool> graphPrepared { false };
     std::atomic<bool> monitorActive { false };
     std::atomic<float> monitorGain { 1.0f };
+    std::atomic<juce::int64> worstRenderTicks { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RateMatchedBridge)
 };

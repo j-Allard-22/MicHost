@@ -6,11 +6,75 @@
 #include "NvAfxLoader.h"
 #include "AudioEngine.h" // michost::log
 
+#include <numeric>
+
+#if JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#endif
+
 const juce::String NvAfxDenoiserProcessor::kIdentifier { "MicHost:NvAfx" };
 
 namespace
 {
     const NvAfxLoader& loader() { return NvAfxLoader::get(); }
+
+    constexpr int frameLength = nvafxExpectedFrameSamples;
+
+    // How long the audio thread will hold a block back for a frame that is due
+    // and not yet returned, before sending it out dry. It turns a Run that
+    // overshoots its 10 ms by a little - the common miss - into no miss at all,
+    // and it is bounded well inside the callback's own period, which the old
+    // in-callback Run was not.
+    constexpr double maxWaitSeconds         = 0.004;
+    constexpr double maxWaitFractionOfBlock = 0.4;
+
+    // Process-wide so the engine can read them without knowing which slot holds
+    // the node. Plain atomic operations only: the audio thread writes lateFrames.
+    std::atomic<juce::int64> worstRunTicks { 0 };
+    std::atomic<int> lateFrames { 0 };
+    std::atomic<int> stallRequestMs { 0 };
+}
+
+double NvAfxDenoiserProcessor::takeWorstRunMs() noexcept
+{
+    return juce::Time::highResolutionTicksToSeconds (worstRunTicks.exchange (0, std::memory_order_relaxed)) * 1000.0;
+}
+
+int NvAfxDenoiserProcessor::takeLateFrames() noexcept
+{
+    return lateFrames.exchange (0, std::memory_order_relaxed);
+}
+
+void NvAfxDenoiserProcessor::stallNextFrameForTesting (int milliseconds) noexcept
+{
+    stallRequestMs.store (milliseconds, std::memory_order_relaxed);
+}
+
+//==============================================================================
+void NvAfxDenoiserProcessor::FrameQueue::resize (int numFrames)
+{
+    // AbstractFifo keeps one slot empty to tell full from empty.
+    fifo.setTotalSize (numFrames + 1);
+    frames.setSize (numFrames + 1, frameLength);
+    frames.clear();
+    sequences.calloc ((size_t) numFrames + 1);
+}
+
+int NvAfxDenoiserProcessor::FrameQueue::writeSlot() const noexcept
+{
+    int start1, size1, start2, size2;
+    fifo.prepareToWrite (1, start1, size1, start2, size2);
+    return size1 > 0 ? start1 : -1;
+}
+
+int NvAfxDenoiserProcessor::FrameQueue::readSlot() const noexcept
+{
+    int start1, size1, start2, size2;
+    fifo.prepareToRead (1, start1, size1, start2, size2);
+    return size1 > 0 ? start1 : -1;
 }
 
 //==============================================================================
@@ -50,6 +114,8 @@ NvAfxDenoiserProcessor::NvAfxDenoiserProcessor()
     effectParam->addListener (this);
     intensityParam->addListener (this);
 
+    wakeEvent = CreateEventW (nullptr, FALSE, FALSE, nullptr);   // auto-reset, not signalled
+
     status.store (loader().isAvailable() ? Status::bypassed : Status::unavailable);
 }
 
@@ -57,8 +123,11 @@ NvAfxDenoiserProcessor::~NvAfxDenoiserProcessor()
 {
     effectParam->removeListener (this);
     intensityParam->removeListener (this);
-    stopThread (4000);   // triggers destroyEffect() at the end of run()
+    stopWorker();        // triggers destroyEffect() at the end of run()
     destroyEffect();     // no-op if the worker already retired it
+
+    if (wakeEvent != nullptr)
+        CloseHandle ((HANDLE) wakeEvent);
 }
 
 //==============================================================================
@@ -107,11 +176,12 @@ juce::String NvAfxDenoiserProcessor::getStatusText() const
 //==============================================================================
 void NvAfxDenoiserProcessor::prepareToPlay (double sampleRate, int maximumExpectedSamplesPerBlock)
 {
-    stopThread (4000);          // defensive: never re-prepare over a live worker
+    stopWorker();               // defensive: never re-prepare over a live worker
     destroyEffect();
     handleReady.store (false, std::memory_order_release);
 
     preparedSampleRate = sampleRate;
+    pipelineActive = false;
 
     // The 48 kHz models are the only ones we ship model paths for; at any other
     // rate we pass through with zero added latency (the app already warns on
@@ -120,30 +190,55 @@ void NvAfxDenoiserProcessor::prepareToPlay (double sampleRate, int maximumExpect
     {
         status.store (Status::wrongSampleRate);
         setLatencySamples (0);
-        inputRing.setSize (0, 0);   // marks the delay path as inactive
         return;
     }
 
-    // FIFOs hold at most one host block plus a partial frame; the constant
-    // 480-sample latency comes from priming the output side with a frame of
-    // silence. Sized generously; allocation here is fine (message thread).
-    const int cap = maximumExpectedSamplesPerBlock + 2 * nvafxExpectedFrameSamples + 16;
+    // Everything is sized here; allocation is fine (message thread).
+    const int blockSize      = juce::jmax (1, maximumExpectedSamplesPerBlock);
+    const int latency        = latencyForBlockSize (blockSize);
+    const int framesPerBlock = blockSize / frameLength + 1;
 
-    inputFifo.setTotalSize (cap);
-    outputFifo.setTotalSize (cap);
-    inputRing.setSize (1, cap);
-    outputRing.setSize (1, cap);
-    inputRing.clear();
+    // A frame stays in the dry ring from the block it is cut in to the block it
+    // is collected in: at most (blockSize + latency) / 480 of them at once, and
+    // one more slot for the frame being cut.
+    const int ringFrames = latency / frameLength + framesPerBlock + 2;
+
+    dryFrames.setSize (ringFrames, frameLength);
+    dryFrames.clear();
+    frameFates.calloc ((size_t) ringFrames);
+
+    for (int i = 0; i < ringFrames; ++i)
+        frameFates[i] = FrameFate::dry;
+
+    // A full queue means the worker is several frames behind; what does not fit
+    // goes out dry, so these only need room for the ordinary case and a little.
+    toWorker.resize (framesPerBlock + 4);
+    fromWorker.resize (framesPerBlock + 4);
+
+    const int outputCapacity = latency + blockSize + frameLength + 16;
+
+    outputFifo.setTotalSize (outputCapacity);
+    outputRing.setSize (1, outputCapacity);
     outputRing.clear();
-    inputFifo.reset();
-    outputFifo.reset();
-    frameIn.clear();
-    frameOut.clear();
 
-    primeLatency();
-    setLatencySamples (nvafxExpectedFrameSamples);
+    // The latency is this much leading silence in the output FIFO. It is the
+    // same whether or not the denoiser is active, so toggling "enabled" never
+    // shifts timing (only content).
+    outputFifo.finishedWrite (latency);
 
-    if (loader().isAvailable())
+    partialFrame = 0;
+    framesCut = 0;
+    framesCollected = 0;
+    previousFrameOnTime = true;
+    collectedSequence.store (0, std::memory_order_release);
+
+    waitBudgetTicks = juce::Time::secondsToHighResolutionTicks (
+        juce::jmin (maxWaitSeconds, maxWaitFractionOfBlock * blockSize / sampleRate));
+
+    pipelineActive = true;
+    setLatencySamples (latency);
+
+    if (loader().isAvailable() && wakeEvent != nullptr)
     {
         status.store (Status::loading);
         startThread();          // run() builds the effect off the audio thread
@@ -156,18 +251,27 @@ void NvAfxDenoiserProcessor::prepareToPlay (double sampleRate, int maximumExpect
 
 void NvAfxDenoiserProcessor::releaseResources()
 {
-    stopThread (4000);
+    stopWorker();
     handleReady.store (false, std::memory_order_release);
     status.store (loader().isAvailable() ? Status::bypassed : Status::unavailable);
 }
 
-void NvAfxDenoiserProcessor::primeLatency()
+// The delay through the node, chosen so that every frame is collected a whole
+// number of blocks after the block that completed it - never in the same one,
+// which would leave the worker no time at all - and at least one frame period
+// (10 ms) after. With g = gcd (480, n), a frame is complete at most n - g
+// samples into the input after its own last sample, so collecting it
+// 480 - g + k n samples after its first is exactly k blocks later. For n = 480
+// that is 480 samples: what running it inside the callback cost.
+//
+// It assumes the host keeps to the block size it prepared with, which the
+// bridge does. Shorter blocks than that still work, but some frames then come
+// due in the block that completed them and go out dry.
+int NvAfxDenoiserProcessor::latencyForBlockSize (int blockSize) noexcept
 {
-    // One frame of leading silence in the output FIFO => steady 480-sample delay
-    // whether or not the denoiser is active, so toggling "enabled" never shifts
-    // timing (only content).
-    frameOut.clear();
-    pushMono (outputFifo, outputRing, frameOut.getReadPointer (0), nvafxExpectedFrameSamples);
+    const int blocksPerFrame = (frameLength + blockSize - 1) / blockSize;
+
+    return frameLength - std::gcd (frameLength, blockSize) + blocksPerFrame * blockSize;
 }
 
 //==============================================================================
@@ -178,56 +282,94 @@ void NvAfxDenoiserProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     const int numCh = buffer.getNumChannels();
     const int n     = buffer.getNumSamples();
 
-    // Inactive delay path (wrong sample rate / not prepared): leave the buffer
-    // as the caller's input - a true pass-through.
-    if (inputRing.getNumSamples() == 0 || numCh == 0 || n == 0)
+    // Inactive (wrong sample rate / not prepared): leave the buffer as the
+    // caller's input - a true pass-through.
+    if (! pipelineActive || numCh == 0 || n == 0)
         return;
 
-    // Accumulate this block's mono input (channel 0; the mic is duplicated
-    // across channels by the bridge).
-    if (inputFifo.getFreeSpace() >= n)
-        pushMono (inputFifo, inputRing, buffer.getReadPointer (0), n);
+    const auto waitDeadline = juce::Time::getHighResolutionTicks() + waitBudgetTicks;
+    const int  ringFrames   = dryFrames.getNumChannels();
 
-    const bool wantDenoise = enabledParam->get();
+    // Cut this block's mono input (channel 0; the mic is duplicated across
+    // channels by the bridge) into frames. Each is kept dry, and queued for the
+    // worker when there is a denoiser to give it to.
+    const bool wantDenoise = enabledParam->get() && handleReady.load (std::memory_order_acquire);
+    const float* input = buffer.getReadPointer (0);
+    bool wakeWorker = false;
 
-    // Guard the handle against a concurrent worker retire without blocking the
-    // audio thread: the worker sets handleReady=false then spin-waits on this
-    // flag before calling NvAFX_DestroyEffect (see destroyEffect()).
-    processingGuard.store (true, std::memory_order_release);
-    const bool canRun = wantDenoise && handleReady.load (std::memory_order_acquire)
-                        && loader().Run != nullptr;
-
-    while (inputFifo.getNumReady() >= nvafxExpectedFrameSamples)
+    for (int done = 0; done < n;)
     {
-        popMono (inputFifo, inputRing, frameIn.getWritePointer (0), nvafxExpectedFrameSamples);
+        const int slot = (int) (framesCut % ringFrames);
+        const int take = juce::jmin (n - done, frameLength - partialFrame);
 
-        bool produced = false;
+        juce::FloatVectorOperations::copy (dryFrames.getWritePointer (slot, partialFrame), input + done, take);
+        partialFrame += take;
+        done += take;
 
-        if (canRun)
+        if (partialFrame == frameLength)
         {
-            const float* in[1]  { frameIn.getReadPointer (0) };
-            float*       out[1] { frameOut.getWritePointer (0) };
+            auto fate = FrameFate::dry;
 
-            if (loader().Run (handle, in, out,
-                              (unsigned) nvafxExpectedFrameSamples, 1) == NVAFX_STATUS_SUCCESS)
-                produced = true;
-            else
-                handleReady.store (false, std::memory_order_release); // stop hammering a broken handle
+            if (wantDenoise)
+            {
+                fate = FrameFate::refused;      // the worker is so far behind that its queue is full
+
+                if (const int queueSlot = toWorker.writeSlot(); queueSlot >= 0)
+                {
+                    juce::FloatVectorOperations::copy (toWorker.frames.getWritePointer (queueSlot),
+                                                       dryFrames.getReadPointer (slot), frameLength);
+                    toWorker.sequences[queueSlot] = framesCut;
+                    toWorker.fifo.finishedWrite (1);
+                    fate = FrameFate::submitted;
+                    wakeWorker = true;
+                }
+            }
+
+            frameFates[slot] = fate;
+            partialFrame = 0;
+            ++framesCut;
         }
-
-        if (! produced)
-            juce::FloatVectorOperations::copy (frameOut.getWritePointer (0),
-                                               frameIn.getReadPointer (0), nvafxExpectedFrameSamples);
-
-        if (outputFifo.getFreeSpace() >= nvafxExpectedFrameSamples)
-            pushMono (outputFifo, outputRing, frameOut.getReadPointer (0), nvafxExpectedFrameSamples);
     }
 
-    processingGuard.store (false, std::memory_order_release);
+    if (wakeWorker)
+        SetEvent ((HANDLE) wakeEvent);
+
+    // Collect, in order, the frames this block's output needs. The latency
+    // guarantees each was cut in an earlier block, so its dry copy is always
+    // there; the denoised one replaces it if the worker has returned it.
+    while (outputFifo.getNumReady() < n
+           && framesCollected < framesCut
+           && outputFifo.getFreeSpace() >= frameLength)
+    {
+        const int slot = (int) (framesCollected % ringFrames);
+        const float* source = dryFrames.getReadPointer (slot);
+        int resultSlot = -1;
+
+        if (frameFates[slot] != FrameFate::dry)
+        {
+            if (frameFates[slot] == FrameFate::submitted)
+                resultSlot = awaitResult (framesCollected, waitDeadline);
+
+            previousFrameOnTime = resultSlot >= 0;
+
+            if (previousFrameOnTime)
+                source = fromWorker.frames.getReadPointer (resultSlot);
+            else
+                lateFrames.fetch_add (1, std::memory_order_relaxed);
+        }
+
+        pushMono (outputFifo, outputRing, source, frameLength);
+
+        if (resultSlot >= 0)
+            fromWorker.fifo.finishedRead (1);
+
+        // Tells the worker this frame is past saving, so that after a stall it
+        // skips straight to one that can still be heard.
+        collectedSequence.store (++framesCollected, std::memory_order_release);
+    }
 
     // Emit the delayed mono result to channel 0, underrun-guarded.
-    const int ready = outputFifo.getNumReady();
-    const int toPop = juce::jmin (ready, n);
+    const int toPop = juce::jmin (outputFifo.getNumReady(), n);
 
     if (toPop > 0)
         popMono (outputFifo, outputRing, buffer.getWritePointer (0), toPop);
@@ -238,6 +380,40 @@ void NvAfxDenoiserProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     // Fan the denoised mono result back out to every channel.
     for (int ch = 1; ch < numCh; ++ch)
         buffer.copyFrom (ch, 0, buffer, 0, 0, n);
+}
+
+// The worker's answer to frame `sequence`: its slot in fromWorker (the caller
+// releases it once copied), or -1 if it is not coming in time.
+//
+// A frame that is due but not back yet is waited for, spinning, until the
+// block's deadline - but only if the frame before it was on time. Once the
+// worker has fallen behind, every frame it returns is late by about as much
+// until it catches up, and holding each block back for them would spend the
+// callback's margin on nothing.
+int NvAfxDenoiserProcessor::awaitResult (juce::int64 sequence, juce::int64 deadlineTicks) noexcept
+{
+    for (;;)
+    {
+        for (int slot; (slot = fromWorker.readSlot()) >= 0;)
+        {
+            const auto returned = fromWorker.sequences[slot];
+
+            if (returned == sequence)
+                return slot;
+
+            if (returned > sequence)
+                return -1;                      // the worker skipped this frame
+
+            fromWorker.fifo.finishedRead (1);   // the answer to a frame already given up on
+        }
+
+        if (! previousFrameOnTime
+            || ! handleReady.load (std::memory_order_acquire)
+            || juce::Time::getHighResolutionTicks() >= deadlineTicks)
+            return -1;
+
+        YieldProcessor();
+    }
 }
 
 //==============================================================================
@@ -265,31 +441,113 @@ void NvAfxDenoiserProcessor::popMono (juce::AbstractFifo& fifo, const juce::Audi
 // Worker thread
 void NvAfxDenoiserProcessor::run()
 {
+    // A reinit asked for before this thread existed (restoring the saved state
+    // sets the parameters) is covered by the build below, which reads the same
+    // desired values; without this the model was loaded twice at every start.
+    reinitRequested.store (false);
+
     if (loader().isAvailable())
-        buildEffect();              // initial (slow) build
+        buildEffect();              // initial (slow) build, at normal priority
+
+    // From here on this thread is part of the audio path: a frame handed over
+    // is due back one frame period later. (Not Thread::setPriority - on Windows
+    // JUCE 8.0.14 passes it the Thread object where the handle should go - and
+    // not startRealtimeThread, which moves the whole process to the realtime
+    // class.)
+    const auto setFramePriority = [] (bool servingFrames)
+    {
+        SetThreadPriority (GetCurrentThread(), servingFrames ? THREAD_PRIORITY_TIME_CRITICAL
+                                                             : THREAD_PRIORITY_NORMAL);
+    };
+
+    setFramePriority (true);
 
     while (! threadShouldExit())
     {
-        wait (-1);                  // sleep until requestReinit()/stopThread()
+        // Set by the audio thread for a frame, requestReinit() and stopWorker().
+        WaitForSingleObject ((HANDLE) wakeEvent, INFINITE);
 
         if (threadShouldExit())
             break;
 
         if (reinitRequested.exchange (false))
         {
+            setFramePriority (false);
             destroyEffect();
             status.store (Status::loading);
             buildEffect();
+            setFramePriority (true);
         }
+
+        serviceFrames();
     }
 
     destroyEffect();
 }
 
+void NvAfxDenoiserProcessor::stopWorker()
+{
+    signalThreadShouldExit();
+
+    if (wakeEvent != nullptr)
+        SetEvent ((HANDLE) wakeEvent);
+
+    stopThread (4000);
+}
+
 void NvAfxDenoiserProcessor::requestReinit()
 {
-    reinitRequested.store (true, std::memory_order_relaxed);
-    notify();                       // wakes run(); harmless if not started yet
+    reinitRequested.store (true);
+
+    if (wakeEvent != nullptr)
+        SetEvent ((HANDLE) wakeEvent);  // wakes run(); harmless if not started yet
+}
+
+void NvAfxDenoiserProcessor::serviceFrames()
+{
+    for (int in; ! threadShouldExit() && ! reinitRequested.load() && (in = toWorker.readSlot()) >= 0;)
+    {
+        const auto sequence = toWorker.sequences[in];
+        const int  out      = fromWorker.writeSlot();
+
+        // Run only what can still be heard: not a frame the audio thread has
+        // already sent out dry (after a stall that is every frame queued during
+        // it), and not one there is no room to return.
+        if (out >= 0
+            && handleReady.load (std::memory_order_acquire)
+            && sequence >= collectedSequence.load (std::memory_order_acquire))
+        {
+            if (stallRequestMs.load (std::memory_order_relaxed) > 0)
+                juce::Thread::sleep (stallRequestMs.exchange (0, std::memory_order_relaxed));
+
+            const float* input[1]  { toWorker.frames.getReadPointer (in) };
+            float*       output[1] { fromWorker.frames.getWritePointer (out) };
+
+            const auto runStart  = juce::Time::getHighResolutionTicks();
+            const auto runStatus = loader().Run (handle, input, output, (unsigned) frameLength, 1);
+            const auto runTicks  = juce::Time::getHighResolutionTicks() - runStart;
+
+            if (runTicks > worstRunTicks.load (std::memory_order_relaxed))
+                worstRunTicks.store (runTicks, std::memory_order_relaxed);
+
+            if (runStatus == NVAFX_STATUS_SUCCESS)
+            {
+                fromWorker.sequences[out] = sequence;
+                fromWorker.fifo.finishedWrite (1);
+            }
+            else
+            {
+                // Stop hammering a broken handle; the audio thread passes the
+                // mic through dry from here on.
+                handleReady.store (false, std::memory_order_release);
+                status.store (Status::failed);
+                michost::log ("NvAFX: Run failed (status " + juce::String ((int) runStatus)
+                              + ") - passing audio through undenoised");
+            }
+        }
+
+        toWorker.fifo.finishedRead (1);
+    }
 }
 
 void NvAfxDenoiserProcessor::buildEffect()
@@ -370,13 +628,10 @@ void NvAfxDenoiserProcessor::destroyEffect()
     if (handle == nullptr)
         return;
 
-    // Stop the audio thread from entering Run with this handle, then wait for
-    // any in-flight Run to finish (RCU-style retire; the worker may block, the
-    // audio thread never does).
+    // Run happens on this same thread (or, for the destructor's call, the
+    // worker has already stopped), so nothing can be inside it now. The audio
+    // thread only needs telling that frames are no longer worth queueing.
     handleReady.store (false, std::memory_order_release);
-
-    while (processingGuard.load (std::memory_order_acquire))
-        juce::Thread::sleep (0);
 
     if (loader().DestroyEffect != nullptr)
         loader().DestroyEffect (handle);
