@@ -8,6 +8,7 @@
 #include <optional>
 #include <utility>
 
+#include "ListenerWatch.h"
 #include "Profile.h"
 #include "RateMatchedBridge.h"
 
@@ -30,13 +31,16 @@ namespace michost
 // All chain mutations must happen on the message thread; AudioProcessorGraph
 // makes topology changes safe against the running audio thread.
 class AudioEngine : private juce::ChangeListener,
-                    private juce::Timer
+                    private juce::Timer,
+                    private juce::AsyncUpdater
 {
 public:
     explicit AudioEngine (juce::PropertiesFile& propertiesFile);
     ~AudioEngine() override;
 
-    void initialise();
+    // startHidden: the app is starting in the tray (login autostart). If nobody
+    // is recording the cable either, the engine starts asleep - see below.
+    void initialise (bool startHidden = false);
     void shutdown();
 
     juce::AudioDeviceManager inputDeviceManager, outputDeviceManager;
@@ -116,9 +120,35 @@ public:
 
     // At-a-glance state for the tray icon. "degraded" = running but on the
     // wrong device, at the wrong rate, or capturing from a virtual cable.
-    enum class Health { ok, degraded, noDevice };
+    // "asleep" = devices closed on purpose because nobody is listening.
+    enum class Health { ok, degraded, noDevice, asleep };
     Health getHealth() const noexcept { return health; }
     juce::String getHealthText() const { return healthText; }
+
+    //==========================================================================
+    // Idle sleep. Everything the chain produces goes into a virtual cable, and
+    // the only way out of a cable is for a program to record its other end. So
+    // while none does - and the window is closed, and monitoring is off -
+    // there is nobody to hear the chain, and the engine closes both devices:
+    // no audio threads, no plugins, no denoiser, and the mic is not open. It
+    // opens them again the moment a program starts recording the cable.
+    //
+    // On by default; only ever applies when the output is a plain virtual cable
+    // (ListenerWatch decides, and every doubt keeps the engine awake).
+    bool isIdleSleepEnabled() const { return props.getBoolValue ("idleSleep", true); }
+    void setIdleSleepEnabled (bool shouldSleepWhenUnheard);
+    bool isAsleep() const noexcept { return asleep; }
+
+    // One line for the UI: asleep, or why awake, or when it will sleep.
+    juce::String getIdleStatusText() const;
+
+    // Supplied by the UI: true while the main window or a plugin editor is on
+    // screen. Someone looking at the chain needs it running (meters, analysers).
+    std::function<bool()> interfaceIsShowing;
+
+    // Called by the UI when that changes, so that opening the window does not
+    // wait for the next 1 Hz tick to wake the chain.
+    void interfaceVisibilityChanged() { triggerAsyncUpdate(); }
 
     // Called by the UI when the user touches a device selector; device-setup
     // changes shortly after are adopted as the new *desired* devices. Changes
@@ -188,7 +218,7 @@ private:
         juce::AudioProcessorGraph::NodeID nodeID;
         juce::String name;
         std::unique_ptr<juce::XmlElement> unloadedXml; // non-null = missing plugin; holds the saved SLOT verbatim
-        bool bypassed = false;                         // user-disabled: kept in the graph but routed around
+        bool bypassed = false;                         // user-disabled: kept in the graph, routed around, then suspended
     };
 
     // What became of one slot when it was built from XML. Drives the restore log
@@ -215,6 +245,21 @@ private:
 
     void changeListenerCallback (juce::ChangeBroadcaster* source) override;
     void timerCallback() override;
+    void handleAsyncUpdate() override;   // the listener watch or the UI reported a change
+
+    // Idle sleep - all message thread. reconcileIdle() is the single owner of
+    // the asleep state: nothing else closes the devices to save CPU or opens
+    // them for a listener.
+    void reconcileIdle();
+    juce::String whyAwake() const;       // empty when nothing needs the chain
+    juce::String watchedOutputName() const;
+    int  sleepHoldSeconds() const;
+    void goToSleep();
+    void wakeUp (const juce::String& why);
+    void wakeSide (WatchedSide&);
+    void releaseOutputHoldWhenReady();
+    bool denoisersHaveSettled() const;
+
     void logCurrentDeviceState (const juce::String& context) const;
     void adoptSideAsDesired (WatchedSide& side, const juce::String& reason);
     void runDeviceWatchdog();
@@ -223,6 +268,7 @@ private:
     void updateHealth();
     void accumulateXRuns (juce::AudioDeviceManager& manager, int& lastSeen, const char* label);
     void rebuildConnections();
+    void idleDisabledSlots();     // suspends disabled slots once the rewiring around them is live
     void restoreChain();
     void saveChain();
 
@@ -282,7 +328,23 @@ private:
     bool hasShutDown = false;
 
     int lastSeenXRunsIn = 0, lastSeenXRunsOut = 0, cumulativeXRuns = 0, timerTicks = 0;
+    int ticksSinceRebuild = 0;   // 1 Hz ticks since rebuildConnections(), capped at 2
     bool monitorArmed = false;   // monitor callback attached + tap running
+
+    // Idle sleep.
+    struct TickTimer final : juce::Timer
+    {
+        std::function<void()> onTick;
+        void timerCallback() override { if (onTick != nullptr) onTick(); }
+    };
+
+    ListenerWatch listenerWatch;
+    TickTimer outputHoldTimer;          // runs only while a wake is holding the output
+    bool asleep = false;
+    juce::uint32 lastNeededMs = 0;      // when something last needed the chain running
+    juce::uint32 fellAsleepMs = 0, wakeStartedMs = 0;
+    int devicesOpenedAfterMs = 0, outputOpenedInMs = 0, settledTicks = 0;
+    int xrunGraceUntilTick = -1;        // see accumulateXRuns()
 
     WatchedSide inputSide  { &inputDeviceManager,  "desiredInputDevice",  {}, true };
     WatchedSide outputSide { &outputDeviceManager, "desiredOutputDevice", {}, false };

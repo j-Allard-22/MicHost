@@ -54,6 +54,12 @@ public:
     Status getStatus() const noexcept { return status.load (std::memory_order_relaxed); }
     juce::String getStatusText() const;
 
+    // False while an effect that is switched on has yet to be built - from
+    // prepareToPlay until the worker has it (or has failed to get it). Audio
+    // passes through undenoised for that long, which is what the engine holds
+    // the cable silent for when it wakes the chain for a listener.
+    bool hasSettled() const noexcept;
+
     // Longest single NvAFX_Run (one 10 ms frame on the GPU) since the last call,
     // in ms, across every instance; 0 if none ran.
     static double takeWorstRunMs() noexcept;
@@ -84,6 +90,13 @@ public:
     void releaseResources() override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
+    // Drops the audio still in flight through the node (up to its latency), so
+    // that a node which has not been processed for a while - a disabled slot is
+    // suspended - starts again with silence, not with 10 ms of whatever was
+    // passing when it stopped. Safe from any thread: it only raises a flag that
+    // the next processBlock acts on.
+    void reset() override;
+
     double getTailLengthSeconds() const override { return 0.0; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
@@ -106,11 +119,13 @@ private:
     void parameterValueChanged (int parameterIndex, float newValue) override;
     void parameterGestureChanged (int, bool) override {}
 
-    // Worker thread: every NvAFX call is made here. It does the slow
-    // NvAFX_CreateEffect / NvAFX_Load (first load builds a TensorRT engine,
-    // ~15-30 s) and any later reinit at normal priority, and between those it
-    // runs the frames the audio thread hands it, at time-critical priority.
-    // One thread for both means Run and DestroyEffect can never overlap.
+    // Worker thread: every NvAFX call is made here, starting with the one that
+    // loads the SDK into the process. It does the slow NvAFX_CreateEffect /
+    // NvAFX_Load (first load builds a TensorRT engine, ~15-30 s) and any later
+    // reinit at normal priority, and between those it runs the frames the audio
+    // thread hands it, at time-critical priority. One thread for both means Run
+    // and DestroyEffect can never overlap. It builds nothing until the audio
+    // thread has had a block that wants denoising.
     void run() override;
 
     void stopWorker();
@@ -139,6 +154,7 @@ private:
 
     static int latencyForBlockSize (int blockSize) noexcept;
     int awaitResult (juce::int64 sequence, juce::int64 deadlineTicks) noexcept;
+    void dropAudioInFlight() noexcept;        // audio thread only
 
     static void pushMono (juce::AbstractFifo&, juce::AudioBuffer<float>&, const float* src, int n);
     static void popMono  (juce::AbstractFifo&, const juce::AudioBuffer<float>&, float* dst, int n);
@@ -164,6 +180,7 @@ private:
     FrameQueue toWorker, fromWorker;
     std::atomic<juce::int64> collectedSequence { 0 };  // frames below this are past saving
     void* wakeEvent = nullptr;                // Win32 auto-reset event: SetEvent takes no lock
+    std::atomic<bool> flushPending { false }; // reset() -> the next processBlock
 
     double preparedSampleRate = 0.0;
 
@@ -182,6 +199,7 @@ private:
     NvAFX_Handle handle = nullptr;
     std::atomic<bool> handleReady { false };
     std::atomic<bool> reinitRequested { false };
+    std::atomic<bool> effectWanted { false };   // a block has wanted denoising since prepareToPlay
     std::atomic<int>  desiredEffectIndex { 0 };
     std::atomic<float> desiredIntensity { 1.0f };
 

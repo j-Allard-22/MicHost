@@ -50,6 +50,30 @@ at <https://github.com/j-Allard-22/MicHost>. Built on [JUCE 8](https://juce.com)
 7. Enable **"Start with Windows"** in MicHost once everything works; it will
    start hidden in the tray at login.
 
+### Sleeping while nothing is recording
+
+MicHost only needs to run while something can hear it. With **"Sleep while
+nothing is recording the cable"** ticked (the default), it watches the cable's
+recording end — *CABLE Output* — and once no program has recorded it for two
+minutes, with the MicHost window closed and monitoring off, it closes both audio
+devices: the plugins stop, the microphone is released and the tray icon turns
+pale blue. When Discord, a game or a recorder starts recording *CABLE Output*,
+MicHost opens the devices again and the processed mic is back on the cable
+about a second later.
+
+- Started hidden at login with nothing recording, it starts asleep. The
+  built-in NVIDIA noise removal then stays out of memory (it needs more than
+  500 MB) until the chain first runs; once loaded, it stays loaded until
+  MicHost quits.
+- Opening the MicHost window wakes the chain, so the meters and plugin editors
+  always show live audio. The line under the checkbox says why it is awake.
+- It sleeps only when the output is a plain virtual cable (VB-CABLE, Virtual
+  Audio Cable), whose recording end it can watch. With any other output, or
+  whenever Windows does not say who is recording, it stays awake.
+- A program that reads the cable without an ordinary Windows recording stream
+  is not seen: Windows' own "Listen to this device", or software using kernel
+  streaming or ASIO. If you rely on one of those, untick the box.
+
 ### Voice-app checklist (or the chain gets re-processed)
 
 Discord and Windows both post-process mic input by default, which stacks
@@ -77,8 +101,12 @@ same machine does not bypass SAC either.
   and `MicHost-devices.txt`, then exits.
 - `MicHost.exe --minimized` starts hidden in the tray (the autostart toggle
   registers exactly this).
+- `MicHost.exe --data-dir=<folder>` runs a second, separate MicHost that keeps
+  its settings and log in that folder — for trying a setup without touching
+  your own. It never changes the "Start with Windows" entry.
 - Log file: `%APPDATA%\MicHost\MicHost.log` — device changes, watchdog
-  actions, xruns, and one bridge-telemetry line per minute
+  actions, xruns, every sleep and wake (`Idle:` lines), and, while the chain
+  runs, one bridge-telemetry line per minute
   (`fill`, `corr` in ppm — the measured clock drift — `underruns/overruns`).
   Include it in bug reports.
 - Settings: `%APPDATA%\MicHost\MicHost.settings` (device choices, scanned

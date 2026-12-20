@@ -116,7 +116,8 @@ NvAfxDenoiserProcessor::NvAfxDenoiserProcessor()
 
     wakeEvent = CreateEventW (nullptr, FALSE, FALSE, nullptr);   // auto-reset, not signalled
 
-    status.store (loader().isAvailable() ? Status::bypassed : Status::unavailable);
+    // Asked of the disk, not of the SDK: constructing a node must not load it.
+    status.store (NvAfxLoader::couldBeAvailable() ? Status::bypassed : Status::unavailable);
 }
 
 NvAfxDenoiserProcessor::~NvAfxDenoiserProcessor()
@@ -162,13 +163,13 @@ juce::String NvAfxDenoiserProcessor::getStatusText() const
 {
     switch (getStatus())
     {
-        case Status::unavailable:     return "SDK unavailable - " + loader().getStatusMessage();
+        case Status::unavailable:     return "SDK unavailable - " + NvAfxLoader::describeUnavailable();
         case Status::wrongSampleRate: return "Needs 48 kHz (graph is at "
                                                  + juce::String (preparedSampleRate / 1000.0, 1) + " kHz)";
         case Status::loading:         return "Building engine… (first load can take 15-30 s)";
         case Status::ready:           return "Active";
         case Status::failed:          return "Failed - see MicHost.log";
-        case Status::bypassed:        return "Idle";
+        case Status::bypassed:        return "Idle - loads when audio next runs through it";
     }
     return {};
 }
@@ -231,6 +232,7 @@ void NvAfxDenoiserProcessor::prepareToPlay (double sampleRate, int maximumExpect
     framesCollected = 0;
     previousFrameOnTime = true;
     collectedSequence.store (0, std::memory_order_release);
+    flushPending.store (false, std::memory_order_release);   // everything is empty already
 
     waitBudgetTicks = juce::Time::secondsToHighResolutionTicks (
         juce::jmin (maxWaitSeconds, maxWaitFractionOfBlock * blockSize / sampleRate));
@@ -238,10 +240,18 @@ void NvAfxDenoiserProcessor::prepareToPlay (double sampleRate, int maximumExpect
     pipelineActive = true;
     setLatencySamples (latency);
 
-    if (loader().isAvailable() && wakeEvent != nullptr)
+    // The worker starts here but builds nothing yet. Loading the SDK commits
+    // several hundred MB that can never be given back, so it waits for the
+    // first block that actually wants denoising (see processBlock): a slot the
+    // user has disabled is suspended and never gets one, and neither does a
+    // chain whose devices are closed because nobody is listening.
+    effectWanted.store (false, std::memory_order_release);
+
+    if (NvAfxLoader::couldBeAvailable() && wakeEvent != nullptr)
     {
-        status.store (Status::loading);
-        startThread();          // run() builds the effect off the audio thread
+        ResetEvent ((HANDLE) wakeEvent);
+        status.store (Status::bypassed);
+        startThread();
     }
     else
     {
@@ -253,7 +263,26 @@ void NvAfxDenoiserProcessor::releaseResources()
 {
     stopWorker();
     handleReady.store (false, std::memory_order_release);
-    status.store (loader().isAvailable() ? Status::bypassed : Status::unavailable);
+    effectWanted.store (false, std::memory_order_release);
+    status.store (NvAfxLoader::couldBeAvailable() ? Status::bypassed : Status::unavailable);
+}
+
+bool NvAfxDenoiserProcessor::hasSettled() const noexcept
+{
+    if (! enabledParam->get())
+        return true;
+
+    switch (getStatus())
+    {
+        case Status::ready:
+        case Status::failed:
+        case Status::unavailable:
+        case Status::wrongSampleRate:   return true;
+        case Status::loading:
+        case Status::bypassed:          break;
+    }
+
+    return false;
 }
 
 // The delay through the node, chosen so that every frame is collected a whole
@@ -286,6 +315,18 @@ void NvAfxDenoiserProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     // caller's input - a true pass-through.
     if (! pipelineActive || numCh == 0 || n == 0)
         return;
+
+    if (flushPending.load (std::memory_order_relaxed)
+        && flushPending.exchange (false, std::memory_order_acq_rel))
+        dropAudioInFlight();
+
+    // The first block that wants denoising is what has the worker load the SDK
+    // and build the effect. After that this is one relaxed load a block.
+    if (enabledParam->get() && ! effectWanted.load (std::memory_order_relaxed))
+    {
+        effectWanted.store (true, std::memory_order_release);
+        SetEvent ((HANDLE) wakeEvent);
+    }
 
     const auto waitDeadline = juce::Time::getHighResolutionTicks() + waitBudgetTicks;
     const int  ringFrames   = dryFrames.getNumChannels();
@@ -382,6 +423,29 @@ void NvAfxDenoiserProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         buffer.copyFrom (ch, 0, buffer, 0, 0, n);
 }
 
+void NvAfxDenoiserProcessor::reset()
+{
+    flushPending.store (true, std::memory_order_release);
+}
+
+// Silences everything cut but not yet heard, and nothing else. The counters and
+// both FIFOs' positions stay as they are, so the delay through the node does
+// not move: the next `latency` samples out are silence, then the input again.
+// A frame the worker was given keeps its sequence number but is collected as
+// (silent) dry audio; its answer, if it comes, is discarded by awaitResult as
+// the answer to a frame already given up on.
+//
+// Runs on the audio thread, at the top of a block: all of this is that thread's
+// own state. No allocation, no lock.
+void NvAfxDenoiserProcessor::dropAudioInFlight() noexcept
+{
+    dryFrames.clear();
+    outputRing.clear();
+
+    for (int i = 0; i < dryFrames.getNumChannels(); ++i)
+        frameFates[i] = FrameFate::dry;
+}
+
 // The worker's answer to frame `sequence`: its slot in fromWorker (the caller
 // releases it once copied), or -1 if it is not coming in time.
 //
@@ -442,12 +506,14 @@ void NvAfxDenoiserProcessor::popMono (juce::AbstractFifo& fifo, const juce::Audi
 void NvAfxDenoiserProcessor::run()
 {
     // A reinit asked for before this thread existed (restoring the saved state
-    // sets the parameters) is covered by the build below, which reads the same
+    // sets the parameters) is covered by the first build, which reads the same
     // desired values; without this the model was loaded twice at every start.
     reinitRequested.store (false);
 
-    if (loader().isAvailable())
-        buildEffect();              // initial (slow) build, at normal priority
+    // Nothing is built until the audio thread has had a block that wants
+    // denoising (effectWanted). Until then a changed effect or intensity only
+    // changes what that first build will read.
+    bool buildAttempted = false;
 
     // From here on this thread is part of the audio path: a frame handed over
     // is due back one frame period later. (Not Thread::setPriority - on Windows
@@ -470,9 +536,13 @@ void NvAfxDenoiserProcessor::run()
         if (threadShouldExit())
             break;
 
-        if (reinitRequested.exchange (false))
+        const bool reinit = reinitRequested.exchange (false);
+
+        if (effectWanted.load (std::memory_order_acquire) && (reinit || ! buildAttempted))
         {
-            setFramePriority (false);
+            buildAttempted = true;
+
+            setFramePriority (false);       // slow: the first one also loads the SDK
             destroyEffect();
             status.store (Status::loading);
             buildEffect();
@@ -552,7 +622,8 @@ void NvAfxDenoiserProcessor::serviceFrames()
 
 void NvAfxDenoiserProcessor::buildEffect()
 {
-    auto& l = loader();
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    auto& l = loader();     // the first call in the process loads the SDK, here on the worker
 
     if (! l.isAvailable())
     {
@@ -604,7 +675,8 @@ void NvAfxDenoiserProcessor::buildEffect()
     michost::log ("NvAFX: loaded \"" + juce::String (selector)
                   + "\" frameSamples=" + juce::String (frameSamples)
                   + " channels=" + juce::String (channels)
-                  + " intensity=" + juce::String (desiredIntensity.load(), 2));
+                  + " intensity=" + juce::String (desiredIntensity.load(), 2)
+                  + " in " + juce::String (juce::roundToInt (juce::Time::getMillisecondCounterHiRes() - start)) + " ms");
 
     if ((int) frameSamples != nvafxExpectedFrameSamples)
     {

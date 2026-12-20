@@ -13,6 +13,35 @@ namespace
     // Env var the SDK redistributable installer sets, e.g.
     // C:\Program Files\NVIDIA Corporation\NVIDIA Audio Effects SDK
     constexpr const char* sdkDirEnvVar = "NVAFX_SDK_DIR";
+
+    std::atomic<bool> sdkHasLoaded { false };
+
+    // What can be known about the SDK from the disk alone. The environment of a
+    // running process does not change, so this is worked out once.
+    struct Installation
+    {
+        juce::String dir, problem;   // problem is empty when the SDK is there
+    };
+
+    const Installation& installation()
+    {
+        static const Installation found = []
+        {
+            Installation i;
+            i.dir = juce::SystemStats::getEnvironmentVariable (sdkDirEnvVar, {}).trim();
+
+            if (i.dir.isEmpty())
+                i.problem = "NVAFX_SDK_DIR is not set (install the NVIDIA Audio Effects SDK redistributable)";
+            else if (! juce::File (i.dir).isDirectory())
+                i.problem = "NVAFX_SDK_DIR points at a missing folder: " + i.dir;
+            else if (! juce::File (i.dir).getChildFile ("NVAudioEffects.dll").existsAsFile())
+                i.problem = "NVAudioEffects.dll is not in " + i.dir;
+
+            return i;
+        }();
+
+        return found;
+    }
 }
 
 const NvAfxLoader& NvAfxLoader::get()
@@ -24,14 +53,38 @@ const NvAfxLoader& NvAfxLoader::get()
     return *instance;
 }
 
+bool NvAfxLoader::isInstalled()
+{
+    return installation().problem.isEmpty();
+}
+
+bool NvAfxLoader::hasLoaded() noexcept
+{
+    return sdkHasLoaded.load (std::memory_order_acquire);
+}
+
+bool NvAfxLoader::couldBeAvailable()
+{
+    return hasLoaded() ? get().isAvailable() : isInstalled();
+}
+
+juce::String NvAfxLoader::describeUnavailable()
+{
+    return hasLoaded() ? get().getStatusMessage() : installation().problem;
+}
+
 NvAfxLoader::NvAfxLoader()
 {
+    const auto start = juce::Time::getMillisecondCounterHiRes();
     loadOrExplainFailure();
+    const auto tookMs = juce::roundToInt (juce::Time::getMillisecondCounterHiRes() - start);
 
     if (available)
-        michost::log ("NvAFX: SDK loaded from " + sdkDir);
+        michost::log ("NvAFX: SDK loaded from " + sdkDir + " in " + juce::String (tookMs) + " ms");
     else
         michost::log ("NvAFX: unavailable - " + status);
+
+    sdkHasLoaded.store (true, std::memory_order_release);
 }
 
 void NvAfxLoader::loadOrExplainFailure()

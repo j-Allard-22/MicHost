@@ -53,6 +53,24 @@ public:
     // Latency added by the bridge at the fill target, in output samples.
     int getBridgeLatencySamples() const noexcept { return inputStage.getLatencySamples(); }
 
+    // While held, the chain runs as usual and nothing leaves it: the cable and
+    // the monitor get silence. The engine holds the output while it wakes the
+    // chain for a listener, until the denoiser has its effect - otherwise the
+    // first moments of every call would be the room, undenoised. Letting go
+    // fades the first block in, so the audio does not start on a step.
+    void setOutputHeld (bool shouldHold) noexcept { outputHeld.store (shouldHold, std::memory_order_relaxed); }
+
+    // Debug escape hatch (props key "bridgeHoldOutput"): never lets go, so an
+    // instance under test can run its whole chain without ever being heard.
+    void setOutputPinnedSilent (bool shouldPin) noexcept { outputPinned.store (shouldPin, std::memory_order_relaxed); }
+
+    // Debug escape hatch (props key "bridgeTestNoise"): the capture side throws
+    // away what the device delivers and feeds the chain quiet white noise
+    // (-40 dBFS peak) at the device's pace instead. A test instance needs it
+    // because the denoiser answers a silent frame without going to the GPU,
+    // and its input must never be the real microphone.
+    void setTestNoise (bool shouldReplaceInput) noexcept { testNoise.store (shouldReplaceInput, std::memory_order_relaxed); }
+
     // Monitoring (message thread). active gates the post-graph tap; gain scales
     // the monitor output ONLY - the cable feed is never touched.
     void setMonitorActive (bool shouldBeActive) noexcept { monitorActive.store (shouldBeActive, std::memory_order_relaxed); }
@@ -149,6 +167,11 @@ private:
     int renderBlockSize = 0;
     std::atomic<bool> graphPrepared { false };
     std::atomic<bool> monitorActive { false };
+    std::atomic<bool> outputHeld { false }, outputPinned { false };
+    bool outputWasHeld = false;             // render thread only
+    std::atomic<bool> testNoise { false };
+    juce::AudioBuffer<float> noiseBuffer;   // capture thread only; sized in captureAboutToStart
+    juce::uint32 noiseState = 0x4D696348;   // capture thread only
     std::atomic<float> monitorGain { 1.0f };
     std::atomic<juce::int64> worstRenderTicks { 0 };
 

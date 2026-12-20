@@ -11,8 +11,16 @@ class MainComponent : public juce::Component,
                       private juce::Timer
 {
 public:
-    explicit MainComponent (AudioEngine& engineToUse);
+    // ownsAutostart is false for an instance started with --data-dir=: the
+    // login autostart entry belongs to the ordinary instance, and a second one
+    // run from another folder must neither show it as its own nor "repair" it
+    // to point at itself.
+    MainComponent (AudioEngine& engineToUse, bool ownsAutostart);
     ~MainComponent() override;
+
+    // A plugin editor can stay on screen after the main window has gone to the
+    // tray; the engine must not sleep under it.
+    bool hasOpenPluginWindows() const noexcept { return ! editorWindows.isEmpty(); }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -77,6 +85,8 @@ private:
     juce::Viewport deviceViewport;      // scrolls the column when the window is too short for it
     bool layingOutDeviceColumn = false;
     juce::ToggleButton autostartToggle { "Start with Windows (minimised to tray)" };
+    juce::ToggleButton idleSleepToggle { "Sleep while nothing is recording the cable" };
+    juce::Label idleStatusLabel;        // what the engine is doing about that, right now
     juce::ToggleButton monitoringToggle { "Enable monitoring" };
     juce::Slider monitorVolumeSlider;
     juce::Label chainHeading, inputHeading, outputHeading, statusLabel, warningLabel;

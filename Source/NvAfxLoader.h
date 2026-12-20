@@ -20,12 +20,34 @@
 // the process. We never call FreeLibrary, which sidesteps NVIDIA's known
 // TensorRT/cuBLAS unload crash (the cublasLt64_11 FreeLibrary-loop workaround)
 // entirely - the OS reclaims everything at exit.
+//
+// Loading is the expensive part and it cannot be undone: the DLLs commit about
+// 230 MB the moment they are mapped and 580 MB once an effect has been built,
+// and destroying the effect gives back under 10 MB of that. So nothing may call
+// get() merely to ask whether the denoiser exists - that is isInstalled(), which
+// only looks at the disk. get() is for the thread that is about to build an
+// effect, and for nobody else.
 class NvAfxLoader
 {
 public:
-    // Loads on first call; cached thereafter. Safe to call from any thread
-    // (first call should be off the audio thread - it hits the filesystem).
+    // Loads the SDK on first call; cached thereafter. Safe to call from any
+    // thread, but never from the audio thread (it loads ~1.5 GB of DLL images)
+    // and never just to find something out - see the three queries below.
     static const NvAfxLoader& get();
+
+    // Whether the SDK is on this machine: NVAFX_SDK_DIR is set and holds
+    // NVAudioEffects.dll. Loads nothing. Decided once per process.
+    static bool isInstalled();
+
+    // Whether get() has already run, i.e. the DLLs are in this process for good.
+    static bool hasLoaded() noexcept;
+
+    // The best answer available without loading anything: what the load found
+    // if it has happened, otherwise whether the SDK is installed.
+    static bool couldBeAvailable();
+
+    // Why couldBeAvailable() is false, worded for the editor and the log.
+    static juce::String describeUnavailable();
 
     bool isAvailable() const noexcept        { return available; }
     juce::String getStatusMessage() const    { return status; }

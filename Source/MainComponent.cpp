@@ -39,7 +39,7 @@ public:
 };
 
 //==============================================================================
-MainComponent::MainComponent (AudioEngine& engineToUse)
+MainComponent::MainComponent (AudioEngine& engineToUse, [[maybe_unused]] bool ownsAutostart)
     : engine (engineToUse),
       inputSelector (engineToUse.inputDeviceManager,
                      1, 2,     // input channels: mono mic up to stereo
@@ -80,6 +80,8 @@ MainComponent::MainComponent (AudioEngine& engineToUse)
     addAndMakeVisible (chainHeading);
     addAndMakeVisible (chainList);
     addAndMakeVisible (autostartToggle);
+    addAndMakeVisible (idleSleepToggle);
+    addAndMakeVisible (idleStatusLabel);
     addAndMakeVisible (statusLabel);
     addAndMakeVisible (warningLabel);
     addAndMakeVisible (monitoringToggle);
@@ -158,28 +160,52 @@ MainComponent::MainComponent (AudioEngine& engineToUse)
     warningLabel.setJustificationType (juce::Justification::centredLeft);
     warningLabel.setColour (juce::Label::textColourId, juce::Colours::orange);
 
-#if JUCE_WINDOWS
-    const juce::String runKey ("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\MicHost");
-    const auto runValue = "\""
-        + juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName()
-        + "\" --minimized";
-
-    auto autostartEnabled = juce::WindowsRegistry::valueExists (runKey);
-
-    // Self-heal a stale entry (exe moved/rebuilt elsewhere), otherwise the
-    // toggle shows enabled while Windows silently fails to launch it at login.
-    if (autostartEnabled && juce::WindowsRegistry::getValue (runKey) != runValue)
-        juce::WindowsRegistry::setValue (runKey, runValue);
-
-    autostartToggle.setToggleState (autostartEnabled, juce::dontSendNotification);
-
-    autostartToggle.onClick = [this, runKey, runValue]
+    // While no program is recording the cable's other end, this window is
+    // closed and monitoring is off, nobody can hear the chain: the engine
+    // closes the mic and the cable and uses no CPU, and opens them again the
+    // moment a program starts recording. The line under the toggle says which
+    // of those is true right now (AudioEngine::getIdleStatusText).
+    idleSleepToggle.setToggleState (engine.isIdleSleepEnabled(), juce::dontSendNotification);
+    idleSleepToggle.onClick = [this]
     {
-        if (autostartToggle.getToggleState())
-            juce::WindowsRegistry::setValue (runKey, runValue);
-        else
-            juce::WindowsRegistry::deleteValue (runKey);
+        engine.setIdleSleepEnabled (idleSleepToggle.getToggleState());
     };
+
+    idleStatusLabel.setFont (juce::Font (juce::FontOptions (12.0f)));
+    idleStatusLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+    idleStatusLabel.setJustificationType (juce::Justification::centredLeft);
+    idleStatusLabel.setMinimumHorizontalScale (0.7f);
+
+#if JUCE_WINDOWS
+    if (ownsAutostart)
+    {
+        const juce::String runKey ("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\MicHost");
+        const auto runValue = "\""
+            + juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName()
+            + "\" --minimized";
+
+        auto autostartEnabled = juce::WindowsRegistry::valueExists (runKey);
+
+        // Self-heal a stale entry (exe moved/rebuilt elsewhere), otherwise the
+        // toggle shows enabled while Windows silently fails to launch it at login.
+        if (autostartEnabled && juce::WindowsRegistry::getValue (runKey) != runValue)
+            juce::WindowsRegistry::setValue (runKey, runValue);
+
+        autostartToggle.setToggleState (autostartEnabled, juce::dontSendNotification);
+
+        autostartToggle.onClick = [this, runKey, runValue]
+        {
+            if (autostartToggle.getToggleState())
+                juce::WindowsRegistry::setValue (runKey, runValue);
+            else
+                juce::WindowsRegistry::deleteValue (runKey);
+        };
+    }
+    else
+    {
+        // Started with --data-dir=: the entry is the ordinary instance's.
+        autostartToggle.setEnabled (false);
+    }
 #else
     autostartToggle.setEnabled (false);
 #endif
@@ -250,7 +276,7 @@ void MainComponent::resized()
 
     chainHeading.setBounds (left.removeFromTop (24));
 
-    auto controls = left.removeFromBottom (132);
+    auto controls = left.removeFromBottom (180);
     auto row1 = controls.removeFromTop (32);
     addButton.setBounds (row1.removeFromLeft (row1.getWidth() / 3).reduced (2));
     removeButton.setBounds (row1.removeFromLeft (row1.getWidth() / 2).reduced (2));
@@ -267,6 +293,8 @@ void MainComponent::resized()
     importButton.setBounds (row3.reduced (2));
 
     autostartToggle.setBounds (controls.removeFromTop (30).reduced (2));
+    idleSleepToggle.setBounds (controls.removeFromTop (28).reduced (2));
+    idleStatusLabel.setBounds (controls.removeFromTop (20).withTrimmedLeft (28));
 
     chainList.setBounds (left.reduced (2, 4));
 
@@ -382,7 +410,13 @@ void MainComponent::timerCallback()
     if (outputDevice != nullptr)
         outRate = outputDevice->getCurrentSampleRate();
 
-    if (inputDevice == nullptr || outputDevice == nullptr)
+    if (engine.isAsleep())
+    {
+        // Only ever seen for the moment between this window appearing and the
+        // devices reopening for it.
+        status = "Asleep - both devices are closed. Waking...";
+    }
+    else if (inputDevice == nullptr || outputDevice == nullptr)
     {
         status = juce::String (inputDevice == nullptr ? "No input device" : "No output device")
                + " open - pick devices on the right.";
@@ -425,6 +459,8 @@ void MainComponent::timerCallback()
                   "to avoid hidden resampling (see README).";
 
     statusLabel.setText (status, juce::dontSendNotification);
+    idleStatusLabel.setText (engine.getIdleStatusText(), juce::dontSendNotification);
+    idleSleepToggle.setToggleState (engine.isIdleSleepEnabled(), juce::dontSendNotification);
     warningLabel.setText (warning, juce::dontSendNotification);
     monitorWarningLabel.setText (engine.getMonitorWarning(), juce::dontSendNotification);
 

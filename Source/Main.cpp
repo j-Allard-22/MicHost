@@ -25,7 +25,7 @@
 class MainWindow : public juce::DocumentWindow
 {
 public:
-    MainWindow (const juce::String& name, AudioEngine& engineToUse, bool startVisible)
+    MainWindow (const juce::String& name, AudioEngine& engineToUse, bool startVisible, bool ownsAutostart)
         : DocumentWindow (name,
                           juce::Desktop::getInstance().getDefaultLookAndFeel()
                               .findColour (juce::ResizableWindow::backgroundColourId),
@@ -33,8 +33,12 @@ public:
           engine (engineToUse)
     {
         setUsingNativeTitleBar (true);
-        setContentOwned (new MainComponent (engine), true);
+        setContentOwned (new MainComponent (engine, ownsAutostart), true);
         setResizable (true, true);
+
+        // The engine sleeps while nobody is listening - and someone looking at
+        // the chain is listening, as far as it is concerned.
+        engine.interfaceIsShowing = [this] { return isShowingToUser(); };
 
         // Below this the chain list, its buttons and the status lines start to
         // collide; MainComponent's fixed strips are sized in pixels.
@@ -45,18 +49,79 @@ public:
         // flashes on screen at every login before the tray hides it.
         if (startVisible)
             setVisible (true);
+        else
+            removeFromDesktop();    // see hideToTray()
+    }
+
+    ~MainWindow() override
+    {
+        engine.interfaceIsShowing = nullptr;
+    }
+
+    // On screen: this window (not minimised), or a plugin editor - those can
+    // outlive it in the tray.
+    bool isShowingToUser() const
+    {
+        if (isOnDesktop() && isVisible() && ! isMinimised())
+            return true;
+
+        if (auto* content = dynamic_cast<MainComponent*> (getContentComponent()))
+            return content->hasOpenPluginWindows();
+
+        return false;
+    }
+
+    void minimisationStateChanged (bool) override
+    {
+        engine.interfaceVisibilityChanged();
     }
 
     // Hide to tray instead of quitting; the tray menu owns the real quit.
     // Hiding is also a natural flush point for any pending plugin tweaks.
     void closeButtonPressed() override
     {
-        setVisible (false);
+        hideToTray();
         engine.saveState();
+    }
+
+    // In the tray the window is not merely invisible: it has no native window
+    // at all. JUCE 8 runs a highest-priority thread per monitor that wakes on
+    // every vertical blank and posts to the message thread, for as long as any
+    // native window of ours sits on that monitor - shown or not. On a 279 Hz
+    // display that was ~560 wake-ups a second, all day, to repaint nothing.
+    // (The tray icon is the other such window: see TrayIcon.)
+    void hideToTray()
+    {
+        if (! isOnDesktop())
+            return;
+
+        stateWhenHidden = getWindowStateAsString();   // position, size and maximised-ness
+        setVisible (false);
+        removeFromDesktop();
+        engine.interfaceVisibilityChanged();
+    }
+
+    void showFromTray()
+    {
+        if (! isOnDesktop())
+        {
+            addToDesktop();
+
+            if (stateWhenHidden.isNotEmpty())
+                restoreWindowStateFromString (stateWhenHidden);
+        }
+
+        setVisible (true);
+        toFront (true);
+
+        // Asleep, this is what wakes the chain. Asynchronous, so the window is
+        // drawn first and the half second of opening devices comes after.
+        engine.interfaceVisibilityChanged();
     }
 
 private:
     AudioEngine& engine;
+    juce::String stateWhenHidden;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainWindow)
 };
@@ -66,9 +131,17 @@ class TrayIcon : public juce::SystemTrayIconComponent,
                  private juce::Timer
 {
 public:
-    TrayIcon (juce::DocumentWindow& windowToControl, AudioEngine& engineToUse)
+    TrayIcon (MainWindow& windowToControl, AudioEngine& engineToUse)
         : window (windowToControl), engine (engineToUse)
     {
+        // This component is a real (never shown) native window: the tray icon's
+        // messages are delivered to it, so it has to exist. Parked where no
+        // monitor is, it stops counting as a window on one, and JUCE's
+        // per-monitor vblank thread can stop when the main window hides - see
+        // MainWindow::hideToTray(). Nothing is ever drawn in it, and the menu
+        // opens at the mouse, not here.
+        setBounds (-32000, -32000, 1, 1);
+
         refresh (true);
         startTimer (1000);
     }
@@ -108,7 +181,8 @@ private:
 
     // The tray is the only always-visible surface, so it carries the health
     // signal: green = processing on the chosen devices, amber = running but
-    // wrong device/rate/feedback, red = no device open.
+    // wrong device/rate/feedback, red = no device open, grey-blue = asleep
+    // (devices closed on purpose: nothing is recording the cable).
     void refresh (bool force)
     {
         auto health = engine.getHealth();
@@ -118,6 +192,7 @@ private:
         {
             auto colour = health == AudioEngine::Health::ok       ? juce::Colours::mediumseagreen
                         : health == AudioEngine::Health::degraded ? juce::Colours::orange
+                        : health == AudioEngine::Health::asleep   ? juce::Colours::lightsteelblue
                                                                   : juce::Colours::indianred;
 
             juce::Image icon (juce::Image::ARGB, 64, 64, true);
@@ -144,11 +219,10 @@ private:
 
     void showWindow()
     {
-        window.setVisible (true);
-        window.toFront (true);
+        window.showFromTray();
     }
 
-    juce::DocumentWindow& window;
+    MainWindow& window;
     AudioEngine& engine;
     AudioEngine::Health lastHealth = AudioEngine::Health::noDevice;
     juce::String lastTooltip;
@@ -164,11 +238,30 @@ public:
     // allowed through (otherwise JUCE forwards their command line to the running
     // instance and they exit silently): the --list-devices and --nvafx-selftest
     // diagnostics, and the plugin-scanner worker this exe respawns as.
+    //
+    // --data-dir=<folder> is the fourth: an instance with its own settings and
+    // log, for trying a build or a chain beside the one that is in use. It is
+    // outside the single-instance handshake altogether, and it never touches
+    // the login autostart entry (MainComponent).
     bool moreThanOneInstanceAllowed() override
     {
         return getCommandLineParameters().contains ("--list-devices")
             || getCommandLineParameters().contains ("--nvafx-selftest")
+            || getCommandLineParameters().contains ("--data-dir=")
             || getCommandLineParameters().contains ("--" + juce::String (scannerProcessUID) + ":");
+    }
+
+    // The folder given with --data-dir=, or an invalid File for the normal
+    // %APPDATA%\MicHost. Read from the parsed arguments, so a quoted path with
+    // spaces arrives whole.
+    static juce::File dataDirOverride()
+    {
+        for (auto& argument : getCommandLineParameterArray())
+            if (argument.startsWith ("--data-dir="))
+                return juce::File::getCurrentWorkingDirectory()
+                           .getChildFile (argument.fromFirstOccurrenceOf ("=", false, false).unquoted());
+
+        return {};
     }
 
     void initialise (const juce::String& commandLine) override
@@ -206,9 +299,19 @@ public:
             return;
         }
 
-        fileLogger.reset (juce::FileLogger::createDefaultAppLogger (
-            "MicHost", "MicHost.log",
-            "MicHost " + getApplicationVersion() + " starting", 128 * 1024));
+        const auto dataDir = dataDirOverride();
+        const auto welcome = "MicHost " + getApplicationVersion() + " starting";
+
+        if (dataDir != juce::File())
+        {
+            dataDir.createDirectory();
+            fileLogger = std::make_unique<juce::FileLogger> (dataDir.getChildFile ("MicHost.log"), welcome, 128 * 1024);
+        }
+        else
+        {
+            fileLogger.reset (juce::FileLogger::createDefaultAppLogger ("MicHost", "MicHost.log", welcome, 128 * 1024));
+        }
+
         juce::Logger::setCurrentLogger (fileLogger.get());
         michost::log ("Launched (command line: \"" + commandLine + "\")");
 
@@ -219,15 +322,28 @@ public:
         options.osxLibrarySubFolder = "Application Support";
         options.millisecondsBeforeSaving = 2000;
         options.storageFormat = juce::PropertiesFile::storeAsXML;
-        appProperties.setStorageParameters (options);
 
-        engine = std::make_unique<AudioEngine> (*appProperties.getUserSettings());
-        engine->initialise();
+        juce::PropertiesFile* settings = nullptr;
+
+        if (dataDir != juce::File())
+        {
+            ownSettings = std::make_unique<juce::PropertiesFile> (dataDir.getChildFile ("MicHost.settings"), options);
+            settings = ownSettings.get();
+        }
+        else
+        {
+            appProperties.setStorageParameters (options);
+            settings = appProperties.getUserSettings();
+        }
 
         auto startMinimised = commandLine.contains ("--minimized")
                            || commandLine.contains ("--minimised");
 
-        mainWindow = std::make_unique<MainWindow> (getApplicationName(), *engine, ! startMinimised);
+        engine = std::make_unique<AudioEngine> (*settings);
+        engine->initialise (startMinimised);
+
+        mainWindow = std::make_unique<MainWindow> (getApplicationName(), *engine, ! startMinimised,
+                                                   /*ownsAutostart*/ dataDir == juce::File());
         trayIcon = std::make_unique<TrayIcon> (*mainWindow, *engine);
     }
 
@@ -241,6 +357,7 @@ public:
 
         engine.reset();
         appProperties.closeFiles();
+        ownSettings.reset();         // saves, if anything is pending
 
         if (fileLogger != nullptr)
         {
@@ -264,10 +381,7 @@ public:
             return;
 
         if (mainWindow != nullptr)
-        {
-            mainWindow->setVisible (true);
-            mainWindow->toFront (true);
-        }
+            mainWindow->showFromTray();
     }
 
 private:
@@ -346,12 +460,46 @@ private:
         }
 #endif
 
+        // First, while the SDK is still out of this process: a node that never
+        // wants denoising must leave it out. That is the whole of the lazy
+        // loading - a disabled slot (suspended: no blocks at all), a node
+        // switched off in its own editor, an intensity changed while it is off.
+        const bool installed = NvAfxLoader::isInstalled();
+        bool stayedOut = false;
+
+        {
+            NvAfxDenoiserProcessor idle;
+            juce::AudioBuffer<float> block (2, nvafxExpectedFrameSamples);
+            juce::MidiBuffer midi;
+
+            idle.getEnabledParam() = false;
+            idle.setPlayConfigDetails (2, 2, 48000.0, nvafxExpectedFrameSamples);
+            idle.prepareToPlay (48000.0, nvafxExpectedFrameSamples);
+
+            for (int i = 0; i < 30; ++i)
+            {
+                block.clear();
+                idle.processBlock (block, midi);
+
+                if (i == 10)
+                    idle.getIntensityParam() = 0.5f;    // asks the worker for a reinit
+
+                juce::Thread::sleep (5);
+            }
+
+            idle.releaseResources();
+            stayedOut = ! NvAfxLoader::hasLoaded();
+        }
+
         auto& loader = NvAfxLoader::get();
 
         juce::String report;
         report << "NVIDIA Audio Effects SDK self-test" << juce::newLine
                << "NVAFX_SDK_DIR : "
                << juce::SystemStats::getEnvironmentVariable ("NVAFX_SDK_DIR", "(not set)") << juce::newLine
+               << "Lazy load     : " << (stayedOut ? "the SDK stayed out of the process while the node was switched off"
+                                                   : "FAILED - a node that was switched off loaded the SDK")
+               << (installed ? "" : " (it is not installed)") << juce::newLine
                << "SDK status    : " << loader.getStatusMessage() << juce::newLine;
 
         bool pass = false;
@@ -484,7 +632,7 @@ private:
             }
 
             if (pass)
-                pass = nvAfxNodeSelfTest (report, referenceIn, referenceOut);
+                pass = nvAfxNodeSelfTest (report, referenceIn, referenceOut) && stayedOut;
 
             // The other exposed effects: confirm their 48 kHz models exist
             // (no full load, to keep the self-test quick).
@@ -512,6 +660,9 @@ private:
     //   dry path  with the denoiser switched off the node must be a pure delay
     //             of exactly the latency it reports, at any block size. This is
     //             what every late frame falls back to.
+    //   reset     what a re-enabled slot is sent: one latency of silence, then
+    //             the input again at the same delay - with the denoiser off,
+    //             and (at the end) with a frame still out with the worker.
     //   denoise   at the real 480-sample block and real-time pace, the node's
     //             output must be the frames a direct NvAFX_Run produced from the
     //             same input, in order, one block later.
@@ -595,8 +746,63 @@ private:
                << " at block " << dryPathSizes << "  [block size (delay in samples)]" << juce::newLine;
 
         //----------------------------------------------------------------------
+        // reset() is what the engine sends a disabled (suspended) slot before
+        // wiring it back in. It must drop what was in flight and nothing else:
+        // one latency of silence, then the input again at the same delay.
+        bool resetClean = true;
+
+        for (const int blockSize : { 480, 128 })
+        {
+            prepare (blockSize);
+
+            const auto latency = (size_t) node.getLatencySamples();
+            juce::AudioBuffer<float> block (2, blockSize);
+            std::vector<float> fed, got;
+
+            for (int i = 0; i < 200; ++i)
+            {
+                if (i == 100)
+                {
+                    node.reset();
+                    fed.clear();
+                    got.clear();
+                }
+
+                for (int s = 0; s < blockSize; ++s)
+                {
+                    block.setSample (0, s, random.nextFloat() - 0.5f);
+                    block.setSample (1, s, block.getSample (0, s));
+                }
+
+                fed.insert (fed.end(), block.getReadPointer (0), block.getReadPointer (0) + blockSize);
+                node.processBlock (block, midi);
+                got.insert (got.end(), block.getReadPointer (0), block.getReadPointer (0) + blockSize);
+            }
+
+            for (size_t i = 0; i < got.size() && resetClean; ++i)
+                resetClean = got[i] == (i < latency ? 0.0f : fed[i - latency]);
+        }
+
+        report << "Reset         : " << (resetClean ? "silence for one latency, then the input at the same delay"
+                                                    : "FAILED") << juce::newLine;
+
+        //----------------------------------------------------------------------
         node.getEnabledParam() = true;
         prepare (frame);
+
+        // The effect is built when the first block that wants denoising
+        // arrives, not before. That block goes out undenoised - the model never
+        // sees it - so one silent block here leaves the node exactly where the
+        // comparison below expects it: a fresh model, and nothing but silence
+        // in flight.
+        {
+            juce::AudioBuffer<float> first (2, frame);
+            first.clear();
+            node.processBlock (first, midi);
+
+            for (int i = 0; i < 3000 && ! node.hasSettled(); ++i)
+                juce::Thread::sleep (20);
+        }
 
         if (node.getStatus() != Node::Status::ready)
         {
@@ -755,12 +961,44 @@ private:
                << (resumed ? "resumed" : "did NOT resume") << (allFinite ? "" : ", output not finite")
                << "; slowest block " << juce::String (slowestBlock, 2) << " ms" << juce::newLine;
 
+        //----------------------------------------------------------------------
+        // The same reset with the denoiser running and a frame out with the
+        // worker: that frame must come out as silence too, whether or not its
+        // answer has arrived, and denoising must carry on from the next one.
+        // (How many of the later frames are on time is the GPU's business, as
+        // in the stall tests: reported, not judged.)
+        for (int i = 0; i < 10; ++i)
+            runNoiseBlock();
+
+        Node::takeLateFrames();
+        node.reset();
+
+        const auto firstBlockAfterReset = (size_t) blocksRun;
+
+        for (int i = 0; i < 20; ++i)
+            runNoiseBlock();
+
+        const auto* afterReset = got.data() + firstBlockAfterReset * (size_t) frame;
+        const auto silentFirst = std::all_of (afterReset, afterReset + frame, [] (float v) { return v == 0.0f; });
+        int denoisedAfter = 0;
+
+        for (auto b = firstBlockAfterReset; b + 1 < (size_t) blocksRun; ++b)
+            denoisedAfter += wentOutDry (b) ? 0 : 1;
+
+        const auto lateAfterReset = Node::takeLateFrames();
+        const auto liveResetOk = silentFirst && denoisedAfter > 0;
+
+        report << "Reset, live   : " << (liveResetOk ? "" : "FAILED - ")
+               << (silentFirst ? "the frame in flight went out silent" : "the frame in flight was NOT silenced")
+               << ", then " << denoisedAfter << " of 19 denoised, " << lateAfterReset << " late" << juce::newLine;
+
         node.releaseResources();
 
-        return dryPathExact && denoiseOk && stallOk;
+        return dryPathExact && resetClean && denoiseOk && stallOk && liveResetOk;
     }
 
     juce::ApplicationProperties appProperties;
+    std::unique_ptr<juce::PropertiesFile> ownSettings;   // --data-dir= only; else appProperties owns the file
     std::unique_ptr<juce::FileLogger> fileLogger;
     std::unique_ptr<PluginScannerSubprocess> storedScannerSubprocess;
     std::unique_ptr<AudioEngine> engine;

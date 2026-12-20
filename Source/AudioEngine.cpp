@@ -16,7 +16,7 @@ AudioEngine::~AudioEngine()
     shutdown();
 }
 
-void AudioEngine::initialise()
+void AudioEngine::initialise (bool startHidden)
 {
     juce::addDefaultFormatsToManager (formatManager);
 
@@ -82,6 +82,21 @@ void AudioEngine::initialise()
     props.setValue (inputSide.propsKey, inputSide.desired);
     props.setValue (outputSide.propsKey, outputSide.desired);
 
+    // Idle sleep: find out, before any device is opened, whether anything is
+    // recording the cable. Starting in the tray with nobody listening is the
+    // login case, and there the chain must never run at all: its first block is
+    // what loads the NVIDIA SDK, and that memory cannot be given back.
+    listenerWatch.onChange = [this] { triggerAsyncUpdate(); };
+    outputHoldTimer.onTick = [this] { releaseOutputHoldWhenReady(); };
+    listenerWatch.setRenderEndpoint (watchedOutputName());
+    listenerWatch.start();
+
+    const auto listeners = listenerWatch.pollNow();
+    const bool startAsleep = startHidden
+                          && isIdleSleepEnabled()
+                          && ! isMonitoringEnabled()
+                          && listeners.state == ListenerWatch::State::quiet;
+
     // Never silently fall back to default devices once the user has chosen:
     // at login the saved (USB) mic may not have enumerated yet, and "default"
     // would render the processed mic into the speakers while Discord reads
@@ -124,6 +139,23 @@ void AudioEngine::initialise()
     outputDeviceManager.addChangeListener (this);
 
     bridge.setFreezeRatio (props.getBoolValue ("bridgeFreezeRatio", false));
+    bridge.setOutputPinnedSilent (props.getBoolValue ("bridgeHoldOutput", false));
+    bridge.setTestNoise (props.getBoolValue ("bridgeTestNoise", false));
+
+    lastNeededMs = juce::Time::getMillisecondCounter();
+
+    if (startAsleep)
+    {
+        // The managers were opened above only so that each knows its device and
+        // setup. Closed again before a callback is attached: no audio has run
+        // and the graph has not been prepared.
+        lastWatchdogActionMs = lastNeededMs;
+        inputDeviceManager.closeAudioDevice();
+        outputDeviceManager.closeAudioDevice();
+        asleep = true;
+        fellAsleepMs = lastNeededMs;
+        listenerWatch.setWatchingClosely (true);
+    }
 
     inputDeviceManager.addAudioCallback (&bridge.getCaptureCallback());
     outputDeviceManager.addAudioCallback (&bridge.getRenderCallback());
@@ -133,6 +165,17 @@ void AudioEngine::initialise()
 
     rebuildConnections();
     logCurrentDeviceState ("Engine initialised");
+
+    if (! isIdleSleepEnabled())
+        michost::log ("Idle: sleep is switched off - the chain runs whether or not anything is listening");
+    else if (listeners.state == ListenerWatch::State::quiet || listeners.state == ListenerWatch::State::heard)
+        michost::log ("Idle: watching " + listeners.watching + " for programs recording it"
+                      + (startAsleep ? " - nothing is, so starting asleep (devices closed)"
+                                     : listeners.listeners.isNotEmpty() ? " - " + listeners.listeners + " is" : juce::String()));
+    else
+        michost::log ("Idle: staying awake - " + (listeners.detail.isNotEmpty() ? listeners.detail
+                                                                                 : juce::String ("the cable's recording endpoint is not known yet")));
+
     updateHealth(); // the tray icon reads health right after construction
     startTimer (1000);
 }
@@ -145,6 +188,10 @@ void AudioEngine::shutdown()
     hasShutDown = true;
 
     stopTimer();
+    outputHoldTimer.stopTimer();
+    listenerWatch.stop();               // joins: after this its thread can no longer reach us
+    listenerWatch.onChange = nullptr;
+    cancelPendingUpdate();
     saveState();
     inputDeviceManager.removeChangeListener (this);
     outputDeviceManager.removeChangeListener (this);
@@ -195,6 +242,16 @@ void AudioEngine::accumulateXRuns (juce::AudioDeviceManager& manager, int& lastS
     // into a monotonic total so soak tests survive unplug/sleep cycles.
     auto current = juce::jmax (0, manager.getXRunCount());
 
+    // A capture stream reports one discontinuity for its very first packet.
+    // Waking from idle sleep starts one every time, and a day of calls must not
+    // read as a day of glitches: what a stream reports in its first two seconds
+    // after a wake is the baseline, not a count.
+    if (timerTicks <= xrunGraceUntilTick)
+    {
+        lastSeen = current;
+        return;
+    }
+
     if (current < lastSeen)
         lastSeen = 0;
 
@@ -236,7 +293,8 @@ void AudioEngine::timerCallback()
     //   late      denoiser frames of the minute that were given up on and went
     //             out undenoised (10 ms each) - the GPU was busy elsewhere (a
     //             game), not this app or its plugins.
-    if (timerTicks % 60 == 0 && bridge.isRunning())
+    // (Props key "debugTelemetrySeconds": a shorter period, for experiments.)
+    if (timerTicks % juce::jlimit (5, 3600, props.getIntValue ("debugTelemetrySeconds", 60)) == 0 && bridge.isRunning())
     {
         const auto renderMs   = bridge.takeWorstRenderMs();
         const auto nvafxMs    = NvAfxDenoiserProcessor::takeWorstRunMs();
@@ -254,9 +312,279 @@ void AudioEngine::timerCallback()
                              : juce::String()));
     }
 
-    runDeviceWatchdog();
+    // Two ticks, not one: see idleDisabledSlots().
+    ticksSinceRebuild = juce::jmin (ticksSinceRebuild + 1, 2);
+
+    if (ticksSinceRebuild == 2)
+        idleDisabledSlots();
+
     reconcileMonitoring();
+    reconcileIdle();        // may close both devices, or open them: before the watchdog looks
+    runDeviceWatchdog();
     updateHealth();
+}
+
+//==============================================================================
+// Idle sleep
+
+void AudioEngine::handleAsyncUpdate()
+{
+    reconcileIdle();
+    updateHealth();
+}
+
+void AudioEngine::setIdleSleepEnabled (bool shouldSleepWhenUnheard)
+{
+    props.setValue ("idleSleep", shouldSleepWhenUnheard);
+    michost::log (juce::String ("Idle: sleep switched ") + (shouldSleepWhenUnheard ? "on" : "off"));
+    reconcileIdle();
+    updateHealth();
+}
+
+// The render endpoint whose far end is watched: the output the user chose, not
+// whatever happens to be open (nothing is, while asleep). The props key is a
+// test hook - it lets an instance that renders somewhere harmless sleep and
+// wake on the real cable's sessions.
+juce::String AudioEngine::watchedOutputName() const
+{
+    return props.getValue ("debugIdleWatchOutput", outputSide.desired);
+}
+
+// How long nothing may have needed the chain before the devices are closed.
+// Long enough that a program which drops and reopens its capture stream -
+// changing channel, or one that only records while a key is held - finds the
+// chain still running.
+int AudioEngine::sleepHoldSeconds() const
+{
+    return juce::jlimit (5, 3600, props.getIntValue ("idleSleepHoldSeconds", 120));
+}
+
+// Why the chain has to be running right now; empty when nothing needs it.
+juce::String AudioEngine::whyAwake() const
+{
+    if (! isIdleSleepEnabled())
+        return "sleep is switched off";
+
+    if (isMonitoringEnabled() && ! monitorEqualsOutput())
+        return "monitoring is on";
+
+    if (interfaceIsShowing != nullptr && interfaceIsShowing())
+        return "the window is open";
+
+    const auto report = listenerWatch.getReport();
+
+    switch (report.state)
+    {
+        case ListenerWatch::State::heard:     return report.listeners + " is recording " + report.watching;
+        case ListenerWatch::State::notACable: return report.detail;
+        case ListenerWatch::State::unknown:   return report.detail.isNotEmpty() ? report.detail
+                                                                                : juce::String ("the cable's recording endpoint is not known yet");
+        case ListenerWatch::State::quiet:     break;
+    }
+
+    return {};
+}
+
+juce::String AudioEngine::getIdleStatusText() const
+{
+    if (! isIdleSleepEnabled())
+        return "Runs all the time.";
+
+    const auto report = listenerWatch.getReport();
+
+    if (asleep)
+        return "Asleep: nothing is recording " + report.watching + ".";
+
+    const auto why = whyAwake();
+
+    if (why.isNotEmpty())
+        return report.state == ListenerWatch::State::notACable || report.state == ListenerWatch::State::unknown
+                 ? "Cannot sleep: " + why + "."
+                 : "Awake: " + why + ".";
+
+    const auto idleFor = (int) ((juce::Time::getMillisecondCounter() - lastNeededMs) / 1000);
+
+    return "Nothing is recording " + report.watching + " - sleeping in "
+         + juce::String (juce::jmax (0, sleepHoldSeconds() - idleFor)) + " s.";
+}
+
+void AudioEngine::reconcileIdle()
+{
+    if (hasShutDown)
+        return;
+
+    listenerWatch.setRenderEndpoint (watchedOutputName());
+
+    const auto now = juce::Time::getMillisecondCounter();
+    const auto why = whyAwake();
+
+    if (why.isNotEmpty())
+    {
+        lastNeededMs = now;
+
+        if (asleep)
+            wakeUp (why);
+    }
+    else if (! asleep && now - lastNeededMs >= (juce::uint32) sleepHoldSeconds() * 1000u)
+    {
+        goToSleep();
+    }
+}
+
+void AudioEngine::goToSleep()
+{
+    michost::log ("Idle: nothing has recorded " + listenerWatch.getReport().watching + " for "
+                  + juce::String (sleepHoldSeconds()) + " s, the window is closed and monitoring is off"
+                    " - going to sleep (closing both devices)");
+
+    outputHoldTimer.stopTimer();
+    bridge.setOutputHeld (false);
+
+    asleep = true;
+    fellAsleepMs = juce::Time::getMillisecondCounter();
+
+    // The device-change messages these two send arrive later; this timestamp
+    // is what stops them being read as the user choosing "no device".
+    lastWatchdogActionMs = fellAsleepMs;
+
+    // Capture first, so nothing is pushing into the stage while the render side
+    // (which releases the graph: every plugin, and the denoiser's worker and
+    // effect) goes down.
+    inputDeviceManager.closeAudioDevice();
+    outputDeviceManager.closeAudioDevice();
+
+    listenerWatch.takeWorstPollMs();
+    listenerWatch.setWatchingClosely (true);
+}
+
+void AudioEngine::wakeUp (const juce::String& why)
+{
+    wakeStartedMs = juce::Time::getMillisecondCounter();
+
+    michost::log ("Idle: waking after " + juce::RelativeTime::milliseconds ((juce::int64) (wakeStartedMs - fellAsleepMs)).getDescription()
+                  + " asleep - " + why
+                  + " (slowest listener poll " + juce::String (listenerWatch.takeWorstPollMs(), 1) + " ms)");
+
+    asleep = false;
+    lastNeededMs = wakeStartedMs;
+    listenerWatch.setWatchingClosely (false);
+
+    // Whoever just started recording must not get the first moments of the
+    // chain: the denoiser builds its effect on the first block it is given and
+    // lets the room through until it has it. The chain runs; the output is
+    // held until releaseOutputHoldWhenReady() sees the denoiser ready.
+    bridge.setOutputHeld (true);
+    settledTicks = 0;
+
+    lastWatchdogActionMs = wakeStartedMs;   // see goToSleep()
+
+    wakeSide (outputSide);  // the render side prepares the graph, so it goes first
+    outputOpenedInMs = (int) (juce::Time::getMillisecondCounter() - wakeStartedMs);
+    wakeSide (inputSide);
+
+    devicesOpenedAfterMs = (int) (juce::Time::getMillisecondCounter() - wakeStartedMs);
+    lastWatchdogActionMs = juce::Time::getMillisecondCounter();
+    xrunGraceUntilTick = timerTicks + 2;
+    outputHoldTimer.startTimer (10);
+}
+
+void AudioEngine::wakeSide (WatchedSide& side)
+{
+    side.backoffSeconds = 5;
+    side.nextReconcileTick = 0;
+    side.loggedWaiting = false;
+
+    const auto setup = side.manager->getAudioDeviceSetup();
+    const auto last = side.isInput ? setup.inputDeviceName : setup.outputDeviceName;
+
+    // The device that was closed, exactly as it was set up.
+    if (last.isNotEmpty() && (side.desired.isEmpty() || last == side.desired))
+        side.manager->restartLastAudioDevice();
+
+    // Not back - unplugged while asleep, or it never opened this session: the
+    // watchdog's own path rescans, then reopens it by name or says what it is
+    // waiting for, and keeps trying from the next tick on.
+    if (side.manager->getCurrentAudioDevice() == nullptr && side.desired.isNotEmpty())
+        reconcileSide (side);
+}
+
+bool AudioEngine::denoisersHaveSettled() const
+{
+    for (auto& slot : chain)
+    {
+        if (slot.bypassed || slot.unloadedXml != nullptr)
+            continue;
+
+        if (auto node = graph.getNodeForId (slot.nodeID))
+            if (auto* denoiser = dynamic_cast<NvAfxDenoiserProcessor*> (node->getProcessor()))
+                if (! denoiser->hasSettled())
+                    return false;
+    }
+
+    return true;
+}
+
+// Runs every 10 ms from wakeUp() until the output is let go.
+void AudioEngine::releaseOutputHoldWhenReady()
+{
+    const auto waitedMs = (int) (juce::Time::getMillisecondCounter() - wakeStartedMs);
+
+    // Nothing to wait for if the chain is not running (a device did not come
+    // back: the watchdog owns that now), and no waiting for ever - a first-ever
+    // load builds a TensorRT engine and can take half a minute.
+    const bool running = bridge.isRunning();
+    const bool settled = ! running || denoisersHaveSettled();
+    const bool gaveUp  = waitedMs >= 5000;
+
+    // A frame cut before the effect was ready still goes out undenoised one
+    // block later, so "ready" has to have held for a few blocks.
+    settledTicks = settled ? settledTicks + 1 : 0;
+
+    if (! gaveUp && settledTicks < 4)
+        return;
+
+    outputHoldTimer.stopTimer();
+    bridge.setOutputHeld (false);
+
+    michost::log ("Idle: awake - audio on the cable " + juce::String (waitedMs) + " ms after the wake began (output and chain ready in "
+                  + juce::String (outputOpenedInMs) + " ms, input in " + juce::String (devicesOpenedAfterMs - outputOpenedInMs) + " ms)"
+                  + (! running ? " - but the chain is not running yet, see the watchdog lines"
+                               : settled ? juce::String()
+                                         : " - the denoiser is still loading: audio goes out undenoised until it is"));
+}
+
+// Stops running the slots the user has disabled. rebuildConnections() only
+// routes around them, and the graph calls every node it holds whether or not
+// anything is wired to it - a disabled RNNoise was 12 % of the render thread.
+// A suspended processor is the one thing the graph skips: it clears that node's
+// buffer and moves on.
+//
+// Deliberately late. A suspended node puts out silence, and the rewiring that
+// takes a slot out of the signal path is asynchronous: suspended at the click,
+// the slot would mute the whole chain until the new topology reached the audio
+// thread. So this waits for the second 1 Hz tick after the last rebuild. The
+// first is not enough - if the message thread was busy, that tick can already
+// be queued ahead of the graph's own async update - but ticks never arrive in
+// bursts, so by the second one the update has run and the audio thread, which
+// adopts it on its next block, is a hundred blocks past it.
+//
+// The other direction is rebuildConnections()'s job, and it is not late.
+void AudioEngine::idleDisabledSlots()
+{
+    for (auto& slot : chain)
+    {
+        if (! slot.bypassed || slot.unloadedXml != nullptr)
+            continue;
+
+        if (auto node = graph.getNodeForId (slot.nodeID))
+        {
+            if (auto* processor = node->getProcessor(); processor != nullptr && ! processor->isSuspended())
+            {
+                processor->suspendProcessing (true);
+                michost::log ("Chain: \"" + slot.name + "\" is disabled - no longer processed");
+            }
+        }
+    }
 }
 
 void AudioEngine::logCurrentDeviceState (const juce::String& context) const
@@ -296,6 +624,11 @@ void AudioEngine::adoptSideAsDesired (WatchedSide& side, const juce::String& rea
 
 void AudioEngine::runDeviceWatchdog()
 {
+    // Asleep, both devices are closed on purpose (reconcileIdle): reopening
+    // them is wakeUp()'s job and nobody else's.
+    if (asleep)
+        return;
+
     // A side with no desired name yet (true first run, until the user picks)
     // has no intent to defend - the watchdog stays inert for it.
     for (auto* side : { &inputSide, &outputSide })
@@ -387,7 +720,14 @@ void AudioEngine::updateHealth()
     auto* inputDevice  = inputDeviceManager.getCurrentAudioDevice();
     auto* outputDevice = outputDeviceManager.getCurrentAudioDevice();
 
-    if (inputDevice == nullptr || outputDevice == nullptr)
+    if (asleep)
+    {
+        // No devices, and that is the point - not the red "no device" state.
+        health = Health::asleep;
+        text = "asleep - nothing is recording " + listenerWatch.getReport().watching
+             + ". Wakes when a program does.";
+    }
+    else if (inputDevice == nullptr || outputDevice == nullptr)
     {
         health = Health::noDevice;
         auto& missingSide = inputDevice == nullptr ? inputSide : outputSide;
@@ -447,7 +787,8 @@ void AudioEngine::updateHealth()
 
     if (health != previous)
         michost::log ("Health: " + juce::String (health == Health::ok ? "OK"
-                                  : health == Health::degraded ? "DEGRADED" : "NO DEVICE")
+                                  : health == Health::degraded ? "DEGRADED"
+                                  : health == Health::asleep ? "ASLEEP" : "NO DEVICE")
                       + " - " + text);
 }
 
@@ -457,6 +798,30 @@ void AudioEngine::rebuildConnections()
     // render-sequence publication, so the audio thread never sees the
     // half-disconnected intermediate topology (which is an audible dropout).
     constexpr auto async = juce::AudioProcessorGraph::UpdateKind::async;
+
+    // A slot that was disabled long enough to be suspended (idleDisabledSlots)
+    // and is enabled again is woken here, before it is wired in: it is still
+    // outside the signal path, so there is nothing to hear. reset() makes it
+    // drop whatever it was holding when it stopped - an old compressor
+    // envelope, a filter's state, the denoiser's last 10 ms - so it starts from
+    // silence, as it did when disabled slots were still being run.
+    for (auto& slot : chain)
+    {
+        if (slot.bypassed || slot.unloadedXml != nullptr)
+            continue;
+
+        if (auto node = graph.getNodeForId (slot.nodeID))
+        {
+            if (auto* processor = node->getProcessor(); processor != nullptr && processor->isSuspended())
+            {
+                processor->reset();
+                processor->suspendProcessing (false);
+                michost::log ("Chain: \"" + slot.name + "\" is enabled - processing again");
+            }
+        }
+    }
+
+    ticksSinceRebuild = 0;   // holds idleDisabledSlots() off until this rewiring is live
 
     for (auto& connection : graph.getConnections())
         graph.removeConnection (connection, async);
@@ -565,7 +930,8 @@ bool AudioEngine::addNoiseSuppression (juce::String& errorMessage)
 
 bool AudioEngine::isNoiseSuppressionAvailable() const
 {
-    return NvAfxLoader::get().isAvailable();
+    // Asked of the disk: this is for a menu label, and must not load the SDK.
+    return NvAfxLoader::couldBeAvailable();
 }
 
 bool AudioEngine::hasNoiseSuppression() const
@@ -934,7 +1300,7 @@ std::unique_ptr<juce::AudioPluginInstance> AudioEngine::resolveInstance (const j
     {
         outcome.kind = SlotOutcome::Kind::internalNode;
         outcome.name = "NVIDIA Noise Removal";
-        outcome.detail = NvAfxLoader::get().isAvailable()
+        outcome.detail = NvAfxLoader::couldBeAvailable()    // a question for the disk: restoring must not load the SDK
                             ? "built into MicHost"
                             : "built into MicHost (NVIDIA SDK not available here - passes audio through)";
 
@@ -1053,7 +1419,16 @@ AudioEngine::makeSlotFromXml (const juce::XmlElement& slotXml,
     auto name = outcome.name;
 
     if (auto node = graph.addNode (std::move (instance), std::nullopt, updateKind))
+    {
+        // A slot that arrives disabled is never wired in, so unlike a slot the
+        // user disables while it is playing (idleDisabledSlots) it can be
+        // suspended on the spot. It then never gets a single block - which for
+        // the NVIDIA node is what keeps the SDK out of the process.
+        if (bypassed)
+            node->getProcessor()->suspendProcessing (true);
+
         return { Slot { node->nodeID, name, nullptr, bypassed }, std::move (outcome) };
+    }
 
     outcome.kind = SlotOutcome::Kind::graphRejected;
     outcome.detail = "the graph could not accept the plugin";
@@ -1250,7 +1625,7 @@ juce::Result AudioEngine::previewProfile (const juce::File& source, ProfilePrevi
             ++preview.willLoad;
             line << "ok        NVIDIA Noise Removal";
 
-            if (! NvAfxLoader::get().isAvailable())
+            if (! NvAfxLoader::couldBeAvailable())
                 line << "  (NVIDIA SDK not installed here - it will pass audio through)";
         }
         else if (formatManager.doesPluginStillExist (saved))

@@ -13,6 +13,7 @@ RateMatchedBridge::RateMatchedBridge (juce::AudioProcessor& processorToDrive)
 
 void RateMatchedBridge::captureAboutToStart (juce::AudioIODevice* device)
 {
+    noiseBuffer.setSize (1, juce::jmax (1, device->getCurrentBufferSizeSamples()), false, false, true);
     inputStage.prepareProducer (device->getCurrentSampleRate());
 }
 
@@ -21,8 +22,31 @@ void RateMatchedBridge::captureStopped()
     inputStage.stopProducer();
 }
 
+// Each of the three callbacks runs with denormals flushed to zero. Nothing here
+// or in JUCE's device threads sets that, and a plugin inherits the calling
+// thread's floating-point mode: without it a filter tail decaying into the
+// noise gate's silence can cost a plugin ten times its normal CPU.
 void RateMatchedBridge::capture (const float* const* inputChannelData, int numInputChannels, int numSamples)
 {
+    const juce::ScopedNoDenormals noDenormals;
+
+    // Test instances only (setTestNoise): the device sets the pace, a
+    // generator supplies the samples.
+    if (testNoise.load (std::memory_order_relaxed) && numSamples <= noiseBuffer.getNumSamples())
+    {
+        auto* noise = noiseBuffer.getWritePointer (0);
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            noiseState = noiseState * 1664525u + 1013904223u;
+            noise[i] = ((float) (noiseState >> 8) * (1.0f / 8388608.0f) - 1.0f) * 0.01f;
+        }
+
+        const float* channels[1] { noise };
+        inputStage.push (channels, 1, numSamples);
+        return;
+    }
+
     inputStage.push (inputChannelData, numInputChannels, numSamples);
 }
 
@@ -65,6 +89,8 @@ void RateMatchedBridge::outputSilence (float* const* outputChannelData, int numO
 
 void RateMatchedBridge::render (float* const* outputChannelData, int numOutputChannels, int numSamples)
 {
+    const juce::ScopedNoDenormals noDenormals;   // covers the whole plugin chain
+
     // Times the whole callback for takeWorstRenderMs(). Single writer (this
     // thread); a reading that races the 1 Hz reset is lost, which is harmless.
     struct WorstTimeRecorder
@@ -99,6 +125,21 @@ void RateMatchedBridge::render (float* const* outputChannelData, int numOutputCh
         processor.processBlock (view, midi);
     }
 
+    // Held: the chain has run (plugins settle, the denoiser gets the block that
+    // makes it build its effect) and its output goes nowhere - what was written
+    // at the top of this callback is silence.
+    if (outputHeld.load (std::memory_order_relaxed) || outputPinned.load (std::memory_order_relaxed))
+    {
+        outputWasHeld = true;
+        return;
+    }
+
+    if (outputWasHeld)
+    {
+        outputWasHeld = false;
+        processBuffer.applyGainRamp (0, numSamples, 0.0f, 1.0f);
+    }
+
     // --- Monitor tap: the processed output, at the cable clock, feeds the
     //     monitor stage's producer. Gated on the consumer actually running, so
     //     an armed-but-deviceless monitor doesn't churn the ring and burn an
@@ -131,6 +172,8 @@ void RateMatchedBridge::monitorStopped()
 
 void RateMatchedBridge::monitorRender (float* const* outputChannelData, int numOutputChannels, int numSamples)
 {
+    const juce::ScopedNoDenormals noDenormals;
+
     outputSilence (outputChannelData, numOutputChannels, numSamples);
 
     if (numSamples <= 0 || numSamples > monitorBuffer.getNumSamples())
