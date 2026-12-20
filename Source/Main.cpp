@@ -367,9 +367,79 @@ public:
         }
     }
 
+    // Reached three ways: the tray menu's Quit, a WM_QUIT posted to the message
+    // thread, and - from inside the window procedure of any JUCE window we own,
+    // the tray icon's included - the WM_QUERYENDSESSION Windows sends when the
+    // PC shuts down or the user logs off.
+    //
+    // For the third, quit() alone is not enough. It only posts a message, and
+    // the teardown runs when the message loop gets to it. Windows does not wait
+    // for that: it terminates the process as soon as its windows have answered
+    // the query and the WM_ENDSESSION that follows, and JUCE answers both at
+    // once (it leaves the second to DefWindowProc). Every PC shutdown ended
+    // MicHost that way - plugins never released, devices never closed, up to
+    // five minutes of plugin changes unsaved, no "Shut down cleanly" in the log.
+    //
+    // What Windows does wait for is the answer to the query (5 seconds for a
+    // program with no window on screen), so at a session end the whole teardown
+    // happens here, before that answer is given. The window whose procedure we
+    // are in may be destroyed by it; JUCE touches nothing of the peer after
+    // this call returns.
+    //
+    // quit() must still follow: JUCE answers the query with "has a quit been
+    // posted?", and FALSE would veto the shutdown. So a shutdown that the user
+    // then cancels has closed MicHost all the same - as it always has.
     void systemRequestedQuit() override
     {
+        if (! quitRequested)
+        {
+            quitRequested = true;
+
+            const auto sessionEnd = calledForSessionEnd();
+            michost::log (sessionEnd ? "Windows is ending the session - shutting down before answering"
+                                     : "Quit requested");
+
+            // First what must not be lost, in case anything after it is slow
+            // or the process does not live to see it.
+            if (engine != nullptr)
+                engine->saveState();
+
+            if (sessionEnd)
+            {
+                answerPendingSentMessages();
+                shutdown();     // JUCE calls it again on the way out: nothing is left for it to do
+            }
+        }
+
         quit();
+    }
+
+    // Our other windows may have the same query waiting for them, and a window
+    // destroyed with a query still unanswered counts as having answered FALSE -
+    // a veto. So before the teardown destroys any, each gets to answer what has
+    // already been sent to it. (Sent messages only: nothing posted is taken off
+    // the queue. The other JUCE windows come back through systemRequestedQuit(),
+    // which by now only calls quit().)
+    static void answerPendingSentMessages()
+    {
+       #if JUCE_WINDOWS
+        MSG message;
+        PeekMessageW (&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+       #endif
+    }
+
+    // True when systemRequestedQuit() was reached from the end-of-session query:
+    // the message thread is inside a message that another thread sent it (the
+    // query is the only such message that leads there), or Windows says the
+    // session is ending.
+    static bool calledForSessionEnd()
+    {
+       #if JUCE_WINDOWS
+        return InSendMessageEx (nullptr) != ISMEX_NOSEND
+            || GetSystemMetrics (SM_SHUTTINGDOWN) != 0;
+       #else
+        return false;
+       #endif
     }
 
     void anotherInstanceStarted (const juce::String& commandLine) override
@@ -1004,6 +1074,7 @@ private:
     std::unique_ptr<AudioEngine> engine;
     std::unique_ptr<MainWindow> mainWindow;
     std::unique_ptr<TrayIcon> trayIcon;
+    bool quitRequested = false;     // systemRequestedQuit() has done its part; later calls only quit()
 };
 
 //==============================================================================
